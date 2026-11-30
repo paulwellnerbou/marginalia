@@ -2,7 +2,11 @@
 
 import { expect, test } from 'bun:test';
 import { type Comment, isBookmark, type Thread } from './api.js';
-import { bookmarkMarkerSpecs } from './bookmark-markers.js';
+import {
+  type BookmarkMarkerSpec,
+  bookmarkMarkerSpecs,
+  bookmarkMarkerTitle,
+} from './bookmark-markers.js';
 
 function comment(id: string, body: string): Comment {
   return {
@@ -78,6 +82,10 @@ test('only anchored bookmarks get a marker, carrying the section that picks thei
         section_index_path: [0, 2],
       },
       own: true,
+      shared: true,
+      label: '',
+      author: 'Paul',
+      removable: true,
     },
   ]);
 });
@@ -91,4 +99,35 @@ test('a bookmark someone else shared is marked as theirs', () => {
     ['s', false],
     ['b', true],
   ]);
+});
+
+function spec(overrides: Partial<BookmarkMarkerSpec>): BookmarkMarkerSpec {
+  return {
+    threadId: 't',
+    blockId: 'block-t',
+    quote: null,
+    section: { heading_path: [], section_index: 0, section_index_path: [0] },
+    own: true,
+    shared: false,
+    label: '',
+    author: 'Paul',
+    removable: true,
+    ...overrides,
+  };
+}
+
+test("a ribbon's hover text names labels, and whose a shared bookmark is", () => {
+  expect(bookmarkMarkerTitle([spec({})])).toBe('');
+  expect(bookmarkMarkerTitle([spec({ label: 'Start here' })])).toBe('Start here');
+  expect(bookmarkMarkerTitle([spec({ shared: true })])).toBe('Your bookmark, shared with everyone');
+  const ada = spec({ own: false, shared: true, author: 'Ada', removable: false });
+  expect(bookmarkMarkerTitle([ada])).toBe(
+    'Shared by Ada\nOnly Ada or a document admin can remove it.',
+  );
+  expect(
+    bookmarkMarkerTitle([
+      { ...ada, label: 'Key passage', removable: true },
+      spec({ label: 'Mine' }),
+    ]),
+  ).toBe('Mine\nKey passage — shared by Ada\nYou can remove it for everyone in the Bookmarks tab.');
 });
