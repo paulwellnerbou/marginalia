@@ -4478,7 +4478,14 @@ button.primary:disabled {
   pointer-events: none;
   user-select: none;
 }
+/* Hoverable only when it has a label or an owner to name. The SVG stays
+   out of hit testing: the hover row ignores non-HTML targets and would hide. */
+.marginalia [data-bookmarked] > marginalia-bookmark[title] {
+  pointer-events: auto;
+  cursor: default;
+}
 .marginalia marginalia-bookmark svg {
+  pointer-events: none;
   display: block;
   width: 100%;
   height: 100%;

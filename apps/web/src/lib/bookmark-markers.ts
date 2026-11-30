@@ -35,6 +35,12 @@ export interface BookmarkMarkerSpec {
   section: AnchorSection;
   /** Made by the viewer, rather than shared by someone else. */
   own: boolean;
+  /** Visible to everyone with access, rather than to its author alone. */
+  shared: boolean;
+  label: string;
+  author: string;
+  /** Whether the viewer may remove it: their own, or as an admin. */
+  removable: boolean;
 }
 
 /**
@@ -56,6 +62,10 @@ export function bookmarkMarkerSpecs(threads: readonly Thread[]): BookmarkMarkerS
         section_index_path: t.anchor.section_index_path,
       },
       own: isOwnBookmark(t),
+      shared: t.comments[0].hidden !== true,
+      label: t.comments[0].body.trim(),
+      author: t.comments[0].author.display_name,
+      removable: t.comments[0].capabilities.delete,
     });
   }
   return specs;
@@ -107,11 +117,10 @@ export function syncBookmarkMarkers(
   root: HTMLElement,
   bookmarks: readonly BookmarkMarkerSpec[],
 ): void {
-  // Block → whether one of the bookmarks on it is the viewer's.
-  const wanted = new Map<HTMLElement, boolean>();
+  const wanted = new Map<HTMLElement, BookmarkMarkerSpec[]>();
   for (const b of bookmarks) {
     const el = resolveAnchorElement(root, b.blockId, b.quote, b.section);
-    if (el) wanted.set(el, b.own || wanted.get(el) === true);
+    if (el) wanted.set(el, [...(wanted.get(el) ?? []), b]);
   }
 
   const marked = new Set<HTMLElement>();
@@ -119,26 +128,55 @@ export function syncBookmarkMarkers(
     const host = marker.parentElement;
     if (host && wanted.has(host) && !marked.has(host)) {
       marked.add(host);
-      markOthers(marker, !wanted.get(host));
+      describe(marker, wanted.get(host) ?? []);
       continue;
     }
     marker.remove();
     if (host && !wanted.has(host)) host.removeAttribute(BOOKMARKED_ATTR);
   }
 
-  for (const [host, own] of wanted) {
+  for (const [host, specs] of wanted) {
     if (marked.has(host)) continue;
     const marker = document.createElement(BOOKMARK_MARKER_TAG);
     marker.setAttribute('aria-hidden', 'true');
-    markOthers(marker, !own);
+    describe(marker, specs);
     marker.innerHTML = RIBBON_SVG;
     host.setAttribute(BOOKMARKED_ATTR, 'true');
     host.append(marker);
   }
 }
 
-function markOthers(marker: HTMLElement, others: boolean): void {
-  if (others === marker.hasAttribute(OTHERS_ATTR)) return;
-  if (others) marker.setAttribute(OTHERS_ATTR, 'true');
-  else marker.removeAttribute(OTHERS_ATTR);
+function describe(marker: HTMLElement, specs: readonly BookmarkMarkerSpec[]): void {
+  const others = !specs.some((b) => b.own);
+  if (others !== marker.hasAttribute(OTHERS_ATTR)) {
+    if (others) marker.setAttribute(OTHERS_ATTR, 'true');
+    else marker.removeAttribute(OTHERS_ATTR);
+  }
+  const title = bookmarkMarkerTitle(specs);
+  if (title === (marker.getAttribute('title') ?? '')) return;
+  if (title) marker.setAttribute('title', title);
+  else marker.removeAttribute('title');
+}
+
+/**
+ * The ribbon's hover text: each label on the block, and for one somebody
+ * else shared, whose it is and why the reader can't take it off. A
+ * private unlabelled bookmark of the reader's own has nothing to say.
+ */
+export function bookmarkMarkerTitle(specs: readonly BookmarkMarkerSpec[]): string {
+  const lines: string[] = [];
+  for (const b of [...specs].sort((x, y) => Number(y.own) - Number(x.own))) {
+    if (b.own) {
+      if (b.label) lines.push(b.shared ? `${b.label} (shared with everyone)` : b.label);
+      else if (b.shared) lines.push('Your bookmark, shared with everyone');
+      continue;
+    }
+    lines.push(b.label ? `${b.label} — shared by ${b.author}` : `Shared by ${b.author}`);
+    lines.push(
+      b.removable
+        ? 'You can remove it for everyone in the Bookmarks tab.'
+        : `Only ${b.author} or a document admin can remove it.`,
+    );
+  }
+  return lines.join('\n');
 }
