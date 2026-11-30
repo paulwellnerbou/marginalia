@@ -159,9 +159,10 @@ function describe(marker: HTMLElement, specs: readonly BookmarkMarkerSpec[]): vo
 }
 
 /**
- * The ribbon's hover text: each label on the block, and for one somebody
- * else shared, whose it is and why the reader can't take it off. A
- * private unlabelled bookmark of the reader's own has nothing to say.
+ * The ribbon's hover text: each label on the block, whether the reader's
+ * own is shared, and for one somebody else shared, whose it is and why the
+ * reader can't take it off. A private unlabelled bookmark of the reader's
+ * own has nothing to say.
  */
 export function bookmarkMarkerTitle(specs: readonly BookmarkMarkerSpec[]): string {
   const lines: string[] = [];
