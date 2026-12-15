@@ -531,38 +531,48 @@ export class GitStore {
   /**
    * Commits that changed the doc file, newest first.
    *
-   * `depth` bounds the walk for callers that only want the newest few
-   * entries. It counts *emitted* entries, not commits visited, so a run
-   * of commits that left the file untouched doesn't consume it — the
-   * walk keeps going until `depth` file-changing commits are found, then
-   * emits the boundary commit as one extra entry. That makes
-   * `history(doc, { depth: n })[i]` identical to the unbounded
-   * `history(doc)[i]` for every `i < n`, which is what the callers that
-   * compare against the tip rely on.
+   * Follows first parents only, which is the line of versions the
+   * document itself went through. The second parent of a three-way accept
+   * is the proposal's own commit. It is written when the proposal is made
+   * and already reads `accept-proposal:`, so `git.log`, which visits every
+   * parent, lists it as an accept by the proposer.
    *
-   * Worth bounding: unbounded, this inflates every commit and tree in
-   * the repo, which on a doc with hundreds of revisions costs more than
-   * the rest of the request put together.
+   * `depth` bounds the walk for callers that only want the newest few
+   * entries. It counts entries, not commits visited, so commits that left
+   * the file untouched don't consume it. Worth bounding: unbounded, this
+   * inflates every commit and tree on main, which on a doc with hundreds
+   * of revisions costs more than the rest of the request put together.
    */
   async history(doc: DocLocator, opts?: { depth?: number }): Promise<HistoryEntry[]> {
     const dir = this.repoDir(doc.uid);
     if (!existsSync(join(dir, '.git'))) return [];
-    const entries = await git.log({
-      fs,
-      dir,
-      filepath: this.filename(doc.format),
-      force: true, // include even if file was deleted in later commits
-      depth: opts?.depth,
-    });
-    return entries.map((e) => ({
-      oid: e.oid,
-      message: e.commit.message,
-      author: {
-        name: e.commit.author.name,
-        email: e.commit.author.email,
-      },
-      timestamp: e.commit.author.timestamp * 1000,
-    }));
+    const filename = this.filename(doc.format);
+    // Shared by the whole walk, or every read loads the pack index anew.
+    const cache = {};
+    type Version = { oid: string; commit: git.CommitObject; fileOid: string | undefined };
+    const load = async (oid: string): Promise<Version> => {
+      const { commit } = await git.readCommit({ fs, dir, oid, cache });
+      const { tree } = await git.readTree({ fs, dir, oid: commit.tree, cache });
+      return { oid, commit, fileOid: tree.find((e) => e.path === filename)?.oid };
+    };
+
+    const entries: HistoryEntry[] = [];
+    let current = await load(await this.mainOid(doc));
+    for (;;) {
+      const { oid, commit, fileOid } = current;
+      const parentOid = commit.parent[0];
+      const parent = parentOid ? await load(parentOid) : null;
+      if (fileOid && fileOid !== parent?.fileOid) {
+        entries.push({
+          oid,
+          message: commit.message,
+          author: { name: commit.author.name, email: commit.author.email },
+          timestamp: commit.author.timestamp * 1000,
+        });
+      }
+      if (!parent || entries.length === opts?.depth) return entries;
+      current = parent;
+    }
   }
 
   /**

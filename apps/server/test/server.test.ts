@@ -1826,6 +1826,122 @@ describe('documents API', () => {
     });
   });
 
+  test('several open proposals accepted one after another each give one history entry, by the accepter', async () => {
+    const paragraphs = ['alpha', 'bravo', 'charlie', 'delta', 'echo'];
+    const source = `# Title\n\n${paragraphs.join('\n\n')}\n`;
+    const created = await upload(CLIENT_A, { markdown: source });
+    const alice = withInvite(headersFor(CLIENT_A), created.admin_invite.token);
+    const inviteRes = await app.hono.fetch(
+      new Request(`http://test/api/documents/${created.uid}/invites`, {
+        method: 'POST',
+        headers: alice,
+        body: JSON.stringify({ display_name: 'Bob', role: 'collaborator' }),
+      }),
+    );
+    const { invite } = (await inviteRes.json()) as { invite: { token: string } };
+    const bob = withInvite(headersFor(CLIENT_B), invite.token);
+    const respond = (threadId: string, headers: Headers, action: string) =>
+      app.hono.fetch(
+        new Request(`http://test/api/documents/${created.uid}/threads/${threadId}/respond`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ action }),
+        }),
+      );
+    const readHistory = async () => {
+      const res = await app.hono.fetch(
+        new Request(`http://test/api/documents/${created.uid}/history`, { headers: alice }),
+      );
+      expect(res.status).toBe(200);
+      const { history } = (await res.json()) as {
+        history: Array<{
+          oid: string;
+          action: string;
+          actor: { display_name: string | null };
+          timestamp: number;
+          restored_from_oid: string | null;
+          proposal: { id: string; author: { display_name: string } } | null;
+        }>;
+      };
+      return history;
+    };
+
+    const blocks = [...locateAllBlocks(source).entries()];
+    const threadIds: string[] = [];
+    for (const text of paragraphs) {
+      const res = await app.hono.fetch(
+        new Request(`http://test/api/documents/${created.uid}/threads`, {
+          method: 'POST',
+          headers: bob,
+          body: JSON.stringify({
+            anchor: { block_id: blocks.find(([, range]) => range.text === text)?.[0], quote: text },
+            proposal: { proposed_text: `${text} proposed` },
+          }),
+        }),
+      );
+      expect(res.status).toBe(201);
+      threadIds.push(((await res.json()) as { thread: { id: string } }).thread.id);
+    }
+
+    // Proposing changes nothing by itself, and a collaborator cannot accept.
+    expect((await respond(threadIds[0]!, bob, 'accept')).status).toBe(403);
+    expect(await readSource(created)).toBe(source);
+    expect((await readHistory()).map((e) => e.action)).toEqual(['upload']);
+
+    // Two accepts, then a revision of a proposal still open, then the rest.
+    const [first, second, third, ...rest] = threadIds as [string, string, string, ...string[]];
+    expect((await respond(first, alice, 'accept')).status).toBe(200);
+    expect((await respond(second, alice, 'accept')).status).toBe(200);
+    const reviseRes = await app.hono.fetch(
+      new Request(`http://test/api/documents/${created.uid}/threads/${rest[0]}`, {
+        method: 'PATCH',
+        headers: bob,
+        body: JSON.stringify({ proposal: { proposed_text: 'delta revised' } }),
+      }),
+    );
+    expect(reviseRes.status).toBe(200);
+    for (const threadId of [third, ...rest]) {
+      expect((await respond(threadId, alice, 'accept')).status).toBe(200);
+    }
+    expect(await readSource(created)).toBe(
+      '# Title\n\nalpha proposed\n\nbravo proposed\n\ncharlie proposed\n\ndelta revised\n\necho proposed\n',
+    );
+
+    const resolvedAt = (threadId: string) =>
+      (
+        app.db.prepare('SELECT resolved_at FROM comments WHERE id = ?').get(threadId) as {
+          resolved_at: number;
+        }
+      ).resolved_at;
+    const newestFirst = [...threadIds].reverse();
+    const history = await readHistory();
+    expect(
+      history.map((e) => [
+        e.action,
+        e.proposal?.id,
+        e.actor.display_name,
+        e.proposal?.author.display_name,
+      ]),
+    ).toEqual([
+      ...newestFirst.map((id) => ['accept-proposal', id, 'Alice', 'Bob']),
+      ['upload', undefined, 'Alice', undefined],
+    ]);
+    expect(history.slice(0, -1).map((e) => e.timestamp)).toEqual(newestFirst.map(resolvedAt));
+
+    // Undoing an accept names the version before it, not the proposal's own commit.
+    const revertRes = await app.hono.fetch(
+      new Request(`http://test/api/documents/${created.uid}/history/${history[0]!.oid}/revert`, {
+        method: 'POST',
+        headers: alice,
+      }),
+    );
+    expect(revertRes.status).toBe(200);
+    expect((await readHistory())[0]).toMatchObject({
+      action: 'restore',
+      restored_from_oid: history[1]!.oid,
+    });
+  });
+
   test('accepting a proposal reanchors the thread to the updated block when the block id changes', async () => {
     const source = '## 2. Loesungskonzept & App-Architektur (Q1 - 30 %)\n\nBody.\n';
     const created = await upload(CLIENT_A, { markdown: source });

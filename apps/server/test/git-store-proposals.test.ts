@@ -203,6 +203,40 @@ Para C baseline.
     expect(after).toContain('Para B baseline.');
   });
 
+  test('history follows main and leaves out the proposal commits merged into it', async () => {
+    const reviewer = { displayName: 'Bob', clientId: 'bob' };
+    const uploadOid = await mainOid();
+    const acceptedOids: string[] = [];
+    for (const [id, letter] of [
+      ['p1', 'A'],
+      ['p2', 'B'],
+      ['p3', 'C'],
+    ] as const) {
+      const proposed = INITIAL.replace(`Para ${letter} baseline.`, `Para ${letter} from ${id}.`);
+      await store.createProposalBranch(doc, uploadOid, id, proposed, author);
+    }
+    for (const id of ['p1', 'p2', 'p3']) {
+      const merged = await store.mergeProposalBranch(doc, id, reviewer);
+      expect(merged).toMatchObject({ ok: true });
+      if (merged.ok) acceptedOids.unshift(merged.oid);
+    }
+
+    const history = await store.history(doc);
+    expect(history.map((e) => e.oid)).toEqual([...acceptedOids, uploadOid]);
+    expect((await store.history(doc, { depth: 2 })).map((e) => e.oid)).toEqual(
+      acceptedOids.slice(0, 2),
+    );
+  });
+
+  test('history skips a save that left the document as it was', async () => {
+    const uploadOid = await mainOid();
+    await store.write(doc, INITIAL, author, 'update');
+    expect(await mainOid()).not.toBe(uploadOid);
+    const { oid } = await store.write(doc, `${INITIAL}\nMore.\n`, author, 'update');
+
+    expect((await store.history(doc)).map((e) => e.oid)).toEqual([oid, uploadOid]);
+  });
+
   test('mergeProposalBranch returns structured conflict info on overlapping edits', async () => {
     const baseOid = await mainOid();
     const aProposed = INITIAL.replace('Para B baseline.', 'Para B from p1.');
