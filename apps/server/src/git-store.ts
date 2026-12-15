@@ -1033,13 +1033,19 @@ export class GitStore {
         `X-Marginalia-Proposal-ID: ${proposalId}\n`;
       const mainBefore = await git.resolveRef({ fs, dir, ref: 'main' });
       const sourceBefore = this.read(doc);
+      let conflict: ProposalMergeConflict = {
+        filepaths: [this.filename(doc.format)],
+        bothModified: [this.filename(doc.format)],
+        deleteByUs: [],
+        deleteByTheirs: [],
+      };
       try {
         const tipOid = await git.resolveRef({ fs, dir, ref: refName });
         if (await isAcceptAtTip(dir, proposalId, mainBefore, tipOid)) {
           return { ok: true, oid: mainBefore };
         }
         const { commit: tip } = await git.readCommit({ fs, dir, oid: tipOid });
-        let oid: string;
+        let oid: string | null;
         if (tip.parent[0] === mainBefore) {
           // A fast-forward would do, but it makes the proposer's commit the
           // accept, and then only the database knows who accepted and when.
@@ -1063,56 +1069,47 @@ export class GitStore {
             author,
             message,
           });
-          oid = result.oid ?? (await git.resolveRef({ fs, dir, ref: 'main' }));
+          // Undoing an accept takes its text out but leaves the proposal's
+          // commit an ancestor of main, so only the text can tell whether
+          // the change is in.
+          oid = result.alreadyMerged
+            ? null
+            : (result.oid ?? (await git.resolveRef({ fs, dir, ref: 'main' })));
         }
-        // Both advance the ref without updating the working tree; checkout
-        // so `read()` reflects the accepted file.
-        await checkoutMovedMain(dir, this.filename(doc.format), mainBefore, sourceBefore);
-        this.noteWriteForMaintenance(doc.uid);
-        return { ok: true, oid };
+        if (oid !== null) {
+          // Both advance the ref without updating the working tree; checkout
+          // so `read()` reflects the accepted file.
+          await checkoutMovedMain(dir, this.filename(doc.format), mainBefore, sourceBefore);
+          this.noteWriteForMaintenance(doc.uid);
+          return { ok: true, oid };
+        }
       } catch (err) {
-        const e = err as Error & {
-          code?: string;
-          data?: {
-            filepaths?: string[];
-            bothModified?: string[];
-            deleteByUs?: string[];
-            deleteByTheirs?: string[];
-          };
-        };
+        const e = err as Error & { code?: string; data?: Partial<ProposalMergeConflict> };
+        if (e.code === 'NotFoundError') return { ok: false, reason: 'absent' };
         // MergeNotSupportedError: several best merge bases (a true
         // criss-cross) — iso-git can't 3-way merge these, native git can.
-        if (e.code === 'MergeConflictError' || e.code === 'MergeNotSupportedError') {
-          const nativeMerge = await this.previewProposalMergeWithGitUnlocked(doc, proposalId);
-          if (nativeMerge.ok) {
-            if (nativeMerge.after === nativeMerge.before) {
-              const oid = await git.resolveRef({ fs, dir, ref: 'main' });
-              return { ok: true, oid };
-            }
-            const oid = await commitFile(dir, this.filename(doc.format), nativeMerge.after, () =>
-              git.commit({ fs, dir, message, author }),
-            );
-            await git.checkout({ fs, dir, ref: 'main', force: true });
-            this.noteWriteForMaintenance(doc.uid);
-            return { ok: true, oid };
-          }
-          if (nativeMerge.reason === 'unavailable') return { ok: false, reason: 'unavailable' };
-          return {
-            ok: false,
-            reason: 'conflict',
-            conflict: {
-              filepaths: e.data?.filepaths ?? [],
-              bothModified: e.data?.bothModified ?? [],
-              deleteByUs: e.data?.deleteByUs ?? [],
-              deleteByTheirs: e.data?.deleteByTheirs ?? [],
-            },
-          };
-        }
-        if (e.code === 'NotFoundError') {
-          return { ok: false, reason: 'absent' };
-        }
-        throw err;
+        if (e.code !== 'MergeConflictError' && e.code !== 'MergeNotSupportedError') throw err;
+        conflict = {
+          filepaths: e.data?.filepaths ?? [],
+          bothModified: e.data?.bothModified ?? [],
+          deleteByUs: e.data?.deleteByUs ?? [],
+          deleteByTheirs: e.data?.deleteByTheirs ?? [],
+        };
       }
+
+      const nativeMerge = await this.previewProposalMergeWithGitUnlocked(doc, proposalId);
+      if (!nativeMerge.ok) {
+        return nativeMerge.reason === 'unavailable'
+          ? { ok: false, reason: 'unavailable' }
+          : { ok: false, reason: 'conflict', conflict };
+      }
+      if (nativeMerge.after === nativeMerge.before) return { ok: true, oid: mainBefore };
+      const oid = await commitFile(dir, this.filename(doc.format), nativeMerge.after, () =>
+        git.commit({ fs, dir, message, author }),
+      );
+      await git.checkout({ fs, dir, ref: 'main', force: true });
+      this.noteWriteForMaintenance(doc.uid);
+      return { ok: true, oid };
     });
   }
 
@@ -1183,7 +1180,7 @@ export class GitStore {
       const mainOid = await git.resolveRef({ fs, dir, ref: 'main' });
       if (await isAcceptAtTip(dir, proposalId, mainOid, tipOid)) return 'merged';
       try {
-        await git.merge({
+        const result = await git.merge({
           fs,
           dir,
           ours: 'main',
@@ -1191,19 +1188,19 @@ export class GitStore {
           dryRun: true,
           author: { name: 'check', email: 'check@local', timestamp: 0, timezoneOffset: 0 },
         });
-        return 'clean';
+        // Says nothing about the text once an accept was undone — see
+        // `mergeProposalBranch`.
+        if (!result.alreadyMerged) return 'clean';
       } catch (err) {
         const e = err as { code?: string };
         // MergeNotSupportedError: iso-git lacks the recursive strategy, so
         // it bails on a true criss-cross with several best merge bases.
         // Native git resolves those, so it gets the same fallback as
         // conflicts.
-        if (e.code === 'MergeConflictError' || e.code === 'MergeNotSupportedError') {
-          const nativeMerge = await this.previewProposalMergeWithGitUnlocked(doc, proposalId);
-          return nativeMerge.ok ? 'clean' : nativeMerge.reason;
-        }
-        throw err;
+        if (e.code !== 'MergeConflictError' && e.code !== 'MergeNotSupportedError') throw err;
       }
+      const nativeMerge = await this.previewProposalMergeWithGitUnlocked(doc, proposalId);
+      return nativeMerge.ok ? 'clean' : nativeMerge.reason;
     });
   }
 
@@ -1458,18 +1455,16 @@ function acceptMessage(proposalId: string, clientId: string, proposalMessage: st
   );
 }
 
+interface ProposalMergeConflict {
+  filepaths: string[];
+  bothModified: string[];
+  deleteByUs: string[];
+  deleteByTheirs: string[];
+}
+
 export type MergeProposalResult =
   | { ok: true; oid: string }
-  | {
-      ok: false;
-      reason: 'conflict';
-      conflict: {
-        filepaths: string[];
-        bothModified: string[];
-        deleteByUs: string[];
-        deleteByTheirs: string[];
-      };
-    }
+  | { ok: false; reason: 'conflict'; conflict: ProposalMergeConflict }
   | { ok: false; reason: 'absent' | 'unavailable' };
 
 export type PreviewProposalMergeResult =

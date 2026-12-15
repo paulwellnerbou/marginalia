@@ -2612,6 +2612,47 @@ describe('documents API', () => {
     return ((await res.json()) as { source: string }).source;
   }
 
+  for (const [form, editFirst] of [
+    ['no merge', false],
+    ['a merge', true],
+  ] as const) {
+    test(`a proposal can be accepted again after an undo, first accept with ${form}`, async () => {
+      const { created, threadId } = await seedProposal(
+        '# Title\n\nalpha\n\nomega\n',
+        'alpha',
+        'beta',
+      );
+      if (editFirst) await saveSource(created, '# Title\n\nalpha\n\nomega edited\n');
+      const original = await readSource(created);
+      const headers = withInvite(headersFor(CLIENT_A), created.admin_invite.token);
+
+      for (let round = 0; round < 3; round++) {
+        const accepted = await acceptThread(created, threadId);
+        expect(accepted.status).toBe(200);
+        expect(await readSource(created)).toBe(original.replace('alpha', 'beta'));
+
+        const undone = await app.hono.fetch(
+          new Request(`http://test/api/documents/${created.uid}/threads/${threadId}/respond`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ action: 'reopen' }),
+          }),
+        );
+        expect(undone.status).toBe(200);
+        expect(await readSource(created)).toBe(original);
+      }
+
+      const res = await app.hono.fetch(
+        new Request(`http://test/api/documents/${created.uid}/history`, { headers }),
+      );
+      const { history } = (await res.json()) as {
+        history: Array<{ action: string; actor: { display_name: string | null } }>;
+      };
+      const accepts = history.filter((entry) => entry.action === 'accept-proposal');
+      expect(accepts).toHaveLength(3);
+    });
+  }
+
   test('PATCH proposal.proposed_text revises the branch in place; accept applies the new text', async () => {
     const source = '# Title\n\nalpha';
     const { created, threadId } = await seedProposal(source, 'alpha', 'beta');

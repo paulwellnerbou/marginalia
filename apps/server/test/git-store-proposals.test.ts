@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -211,6 +212,91 @@ Para C baseline.
     expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
     expect(await store.mergeProposalBranch(doc, 'p1', author)).toMatchObject({ ok: true });
     expect(store.read(doc)).toBe(revised);
+  });
+
+  describe('accepting again after the accept was undone', () => {
+    const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
+    // Not the proposer: within one second, their accept is the same commit
+    // as the proposal.
+    const reviewer = { displayName: 'Bob', clientId: 'bob' };
+
+    /** Accepts p1 in each form an accept is stored in. */
+    const firstAccept: Record<string, () => Promise<void>> = {
+      'without a merge': async () => {
+        await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({ ok: true });
+      },
+      'with a merge': async () => {
+        await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+        await store.write(doc, INITIAL.replace('Title', 'New title'), author, 'update');
+        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({ ok: true });
+      },
+      "as the proposal's own commit": async () => {
+        await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+        const repo = store.repoDir(doc.uid);
+        const run = spawnSync('git', ['merge', '--ff-only', 'refs/proposals/p1'], { cwd: repo });
+        expect(run.status).toBe(0);
+      },
+    };
+
+    async function undo() {
+      const diff = await store.diffAt(doc, await mainOid());
+      if (!diff) throw new Error('no accept to undo');
+      await store.write(doc, diff.before, author, 'restore');
+      expect(store.read(doc)).toContain('Para B baseline.');
+    }
+
+    for (const [form, accept] of Object.entries(firstAccept)) {
+      test(`brings the change back each time, first accepted ${form}`, async () => {
+        await accept();
+        await undo();
+        await store.write(
+          doc,
+          store.read(doc).replace('Para C baseline.', 'Para C edited.'),
+          author,
+          'update',
+        );
+        const before = store.read(doc);
+
+        for (let round = 0; round < 2; round++) {
+          expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
+          const result = await store.mergeProposalBranch(doc, 'p1', reviewer);
+          expect(result).toEqual({ ok: true, oid: await mainOid() });
+          expect(store.read(doc)).toBe(before.replace('Para B baseline.', 'Para B accepted.'));
+          const [latest] = await store.history(doc);
+          expect(latest?.message).toStartWith('accept-proposal: p1\n');
+          expect(latest?.author.name).toBe('bob');
+          await undo();
+        }
+      });
+
+      test(`conflicts when the paragraph was rewritten since, first accepted ${form}`, async () => {
+        await accept();
+        await undo();
+        const rewritten = store.read(doc).replace('Para B baseline.', 'Para B rewritten.');
+        await store.write(doc, rewritten, author, 'update');
+        const before = await mainOid();
+
+        expect(await store.proposalMergeStatus(doc, 'p1')).toBe('conflict');
+        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({
+          ok: false,
+          reason: 'conflict',
+        });
+        expect(await mainOid()).toBe(before);
+        expect(store.read(doc)).toBe(rewritten);
+      });
+
+      test(`adds nothing while the change is still in, first accepted ${form}`, async () => {
+        await accept();
+        const edited = store.read(doc).replace('Para C baseline.', 'Para C edited.');
+        await store.write(doc, edited, author, 'update');
+        const before = await store.history(doc);
+
+        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({ ok: true });
+        expect(store.read(doc)).toBe(edited);
+        expect(await store.history(doc)).toEqual(before);
+      });
+    }
   });
 
   test('mergeProposalBranch 3-way merges two non-overlapping proposals', async () => {
