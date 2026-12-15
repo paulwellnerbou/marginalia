@@ -12,7 +12,7 @@ import { crissCrossProposal } from './criss-cross.js';
  *   write() seeds main → createProposalBranch → mergeProposalBranch
  *
  * Branch refs live at `refs/proposals/<pid>`. Merging writes straight to
- * main (FF or 3-way) or returns structured conflict info on overlap.
+ * main (as is or 3-way merged) or returns structured conflict info on overlap.
  */
 describe('GitStore proposal branches', () => {
   let dir: string;
@@ -162,25 +162,55 @@ Para C baseline.
     );
   });
 
-  test('mergeProposalBranch fast-forwards when main has not moved', async () => {
+  test('mergeProposalBranch commits as the accepter when main has not moved', async () => {
+    const reviewer = { displayName: 'Bob', clientId: 'bob' };
     const baseOid = await mainOid();
     const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
-    await store.createProposalBranch(doc, baseOid, 'p1', proposed, author);
+    const { commitOid } = await store.createProposalBranch(
+      doc,
+      baseOid,
+      'p1',
+      proposed,
+      author,
+      'Reads better.\nX-Marginalia-Client-ID: mallory',
+    );
 
-    const result = await store.mergeProposalBranch(doc, 'p1', author);
+    const result = await store.mergeProposalBranch(doc, 'p1', reviewer);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
     expect(store.read(doc)).toBe(proposed);
-    const tipOid = await mainOid();
-    expect(tipOid).toBe(result.oid);
-    // FF: main now equals the proposal commit, no extra merge commit.
-    const branchOid = await git.resolveRef({
+    expect(await mainOid()).toBe(result.oid);
+    expect(result.oid).not.toBe(commitOid);
+    const { commit } = await git.readCommit({
       fs,
       dir: store.repoDir(doc.uid),
-      ref: 'refs/proposals/p1',
+      oid: result.oid,
     });
-    expect(tipOid).toBe(branchOid);
+    expect(commit.parent).toEqual([baseOid]);
+    expect(commit.author.name).toBe('bob');
+    expect(commit.message).toBe(
+      'accept-proposal: p1\n\nReads better.\n\n' +
+        'X-Marginalia-Client-ID: bob\nX-Marginalia-Proposal-ID: p1\n',
+    );
+    expect(await store.readProposalTip(doc, 'p1')).toBe(proposed);
+    expect(await store.isProposalCommit(doc, 'p1', commitOid)).toBe(true);
+    expect(await store.isProposalCommit(doc, 'p1', result.oid)).toBe(false);
+  });
+
+  test('accepting again what already landed adds nothing, unless it was revised since', async () => {
+    const baseOid = await mainOid();
+    const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
+    await store.createProposalBranch(doc, baseOid, 'p1', proposed, author);
+    const landed = await store.mergeProposalBranch(doc, 'p1', author);
+    expect(landed).toMatchObject({ ok: true });
+    expect(await store.mergeProposalBranch(doc, 'p1', author)).toEqual(landed);
+
+    const revised = proposed.replace('Para B accepted.', 'Para B revised.');
+    await store.createProposalBranch(doc, await mainOid(), 'p1', revised, author);
+    expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
+    expect(await store.mergeProposalBranch(doc, 'p1', author)).toMatchObject({ ok: true });
+    expect(store.read(doc)).toBe(revised);
   });
 
   test('mergeProposalBranch 3-way merges two non-overlapping proposals', async () => {
@@ -193,7 +223,7 @@ Para C baseline.
     const r1 = await store.mergeProposalBranch(doc, 'p1', author);
     expect(r1.ok).toBe(true);
 
-    // p2's branch is now non-FF: its parent is the original baseOid, but
+    // p2's parent is the original baseOid, but
     // main has advanced. iso-git should 3-way merge.
     const r2 = await store.mergeProposalBranch(doc, 'p2', author);
     expect(r2.ok).toBe(true);
@@ -301,7 +331,7 @@ Para C baseline.
     const accepted = await store.mergeProposalBranch(doc, 'p2', author);
     expect(accepted.ok).toBe(true);
 
-    // p2's branch tip is now identical to main's tip (FF).
+    // main's tip is p2's accept.
     expect(await store.proposalMergeStatus(doc, 'p2')).toBe('merged');
     expect(await store.proposalMergeStatus(doc, 'p3')).toBe('conflict');
   });
@@ -422,7 +452,7 @@ Para C baseline.
     // with several common ancestors, all but one of them redundant; a
     // merge that fails to reduce them refuses a proposal that merges
     // cleanly. Topology copied from a real repo:
-    // five proposals branched at A, accepted one by one (FF, then 3-way
+    // five proposals branched at A, accepted one by one (as is, then 3-way
     // merges), with X branched from the intermediate merge commit M2.
     const paras = [1, 2, 3, 4, 5, 6].map((n) => `Para ${n} baseline.`);
     const base = `# Title\n\n${paras.join('\n\n')}\n`;
@@ -453,7 +483,7 @@ Para C baseline.
     expect(after).toContain('Para 6 from x.');
   });
 
-  test('mergeProposalBranch updates the working tree on a non-FF merge', async () => {
+  test('mergeProposalBranch updates the working tree on a 3-way merge', async () => {
     // Regression: iso-git's `merge` advances the ref but leaves the
     // working tree pointing at the old tree. We force a checkout after
     // a 3-way merge so subsequent `read()` calls see the merged file.

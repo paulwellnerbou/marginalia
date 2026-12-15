@@ -132,8 +132,8 @@ describe.skipIf(process.getuid?.() === 0)('GitStore write rollback', () => {
 
   const mainOid = () => git.resolveRef({ fs, dir: store.repoDir(doc.uid), ref: 'main' });
 
-  for (const kind of ['fast-forward', 'three-way'] as const) {
-    test(`a ${kind} accept whose checkout fails moves main back`, async () => {
+  for (const kind of ['unmerged', 'three-way'] as const) {
+    test(`an accept (${kind}) whose checkout fails moves main back`, async () => {
       const base = '# Title\n\nPara A.\n\nPara B.\n';
       await store.write(doc, base, author, 'upload');
       const branchedAt = await mainOid();

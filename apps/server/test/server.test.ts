@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1747,19 +1747,27 @@ describe('documents API', () => {
     });
   });
 
-  describe('a fast-forward accept in history', () => {
+  describe('an accept in history that needed no merge', () => {
     const source = '# Title\n\nalpha';
     const blockId = () =>
       [...locateAllBlocks(source).entries()].find(([, range]) => range.text === 'alpha')?.[0];
 
-    async function proposeAndAccept(
-      created: Awaited<ReturnType<typeof upload>>,
-      proposerHeaders: Headers,
-    ) {
+    /** Alice's document with an open proposal, Bob's unless `byAlice`. */
+    async function propose({ byAlice = false } = {}) {
+      const created = await upload(CLIENT_A, { markdown: source });
+      const alice = withInvite(headersFor(CLIENT_A), created.admin_invite.token);
+      const inviteRes = await app.hono.fetch(
+        new Request(`http://test/api/documents/${created.uid}/invites`, {
+          method: 'POST',
+          headers: alice,
+          body: JSON.stringify({ display_name: 'Bob', role: 'collaborator' }),
+        }),
+      );
+      const { invite } = (await inviteRes.json()) as { invite: { token: string } };
       const proposeRes = await app.hono.fetch(
         new Request(`http://test/api/documents/${created.uid}/threads`, {
           method: 'POST',
-          headers: proposerHeaders,
+          headers: byAlice ? alice : withInvite(headersFor(CLIENT_B), invite.token),
           body: JSON.stringify({
             anchor: { block_id: blockId(), quote: 'alpha' },
             proposal: { proposed_text: 'beta' },
@@ -1768,61 +1776,99 @@ describe('documents API', () => {
       );
       expect(proposeRes.status).toBe(201);
       const { thread } = (await proposeRes.json()) as { thread: { id: string } };
-      const acceptRes = await app.hono.fetch(
-        new Request(`http://test/api/documents/${created.uid}/threads/${thread.id}/respond`, {
-          method: 'POST',
-          headers: withInvite(headersFor(CLIENT_A), created.admin_invite.token),
-          body: JSON.stringify({ action: 'accept' }),
-        }),
-      );
-      expect(acceptRes.status).toBe(200);
 
-      const historyRes = await app.hono.fetch(
-        new Request(`http://test/api/documents/${created.uid}/history`, {
-          headers: withInvite(headersFor(CLIENT_A), created.admin_invite.token),
-        }),
-      );
-      const { history } = (await historyRes.json()) as {
-        history: Array<{
-          action: string;
-          actor: { client_id: string | null; display_name: string | null };
-          timestamp: number;
-        }>;
+      const respond = async (action: 'accept' | 'reopen') => {
+        const res = await app.hono.fetch(
+          new Request(`http://test/api/documents/${created.uid}/threads/${thread.id}/respond`, {
+            method: 'POST',
+            headers: alice,
+            body: JSON.stringify({ action }),
+          }),
+        );
+        expect(res.status).toBe(200);
       };
-      const stored = app.db
-        .prepare('SELECT created_at, resolved_at FROM comments WHERE id = ?')
-        .get(thread.id) as { created_at: number; resolved_at: number };
-      return { accept: history.find((e) => e.action === 'accept-proposal'), stored };
+      const readAccept = async () => {
+        const res = await app.hono.fetch(
+          new Request(`http://test/api/documents/${created.uid}/history`, { headers: alice }),
+        );
+        const { history } = (await res.json()) as {
+          history: Array<{
+            action: string;
+            actor: { client_id: string | null; display_name: string | null };
+            timestamp: number;
+          }>;
+        };
+        return history.find((e) => e.action === 'accept-proposal');
+      };
+      const stored = () =>
+        app.db
+          .prepare('SELECT created_at, resolved_at FROM comments WHERE id = ?')
+          .get(thread.id) as { created_at: number; resolved_at: number };
+      return { created, threadId: thread.id, respond, readAccept, stored };
+    }
+
+    /**
+     * Accepts by moving main onto the proposal's own commit, the form in
+     * which accepts are stored in documents from older releases.
+     */
+    async function acceptByFastForward({
+      created,
+      threadId,
+      respond,
+    }: Awaited<ReturnType<typeof propose>>) {
+      const merge = spyOn(app.store, 'mergeProposalBranch').mockImplementationOnce(async () => {
+        const repo = app.store.repoDir(created.uid);
+        const run = spawnSync('git', ['merge', '--ff-only', `refs/proposals/${threadId}`], {
+          cwd: repo,
+        });
+        expect(run.status).toBe(0);
+        return { ok: true, oid: await app.store.mainOid({ uid: created.uid, format: 'markdown' }) };
+      });
+      try {
+        await respond('accept');
+      } finally {
+        merge.mockRestore();
+      }
     }
 
     test('is dated and attributed to the accept, not the proposal', async () => {
-      const created = await upload(CLIENT_A, { markdown: source });
-      const inviteRes = await app.hono.fetch(
-        new Request(`http://test/api/documents/${created.uid}/invites`, {
-          method: 'POST',
-          headers: withInvite(headersFor(CLIENT_A), created.admin_invite.token),
-          body: JSON.stringify({ display_name: 'Bob', role: 'collaborator' }),
-        }),
-      );
-      const { invite } = (await inviteRes.json()) as { invite: { token: string } };
-
-      const { accept, stored } = await proposeAndAccept(
-        created,
-        withInvite(headersFor(CLIENT_B), invite.token),
-      );
+      const doc = await propose();
+      await doc.respond('accept');
+      const accept = await doc.readAccept();
+      const stored = doc.stored();
       expect(accept?.timestamp).toBe(stored.resolved_at);
       expect(accept?.timestamp ?? 0).toBeGreaterThanOrEqual(stored.created_at);
-      expect(accept?.actor).toEqual({ client_id: null, display_name: 'Alice' });
+      expect(accept?.actor).toEqual({ client_id: CLIENT_A.id, display_name: 'Alice' });
     });
 
     test('keeps the client id when the proposer accepted it', async () => {
-      const created = await upload(CLIENT_A, { markdown: source });
-      const { accept, stored } = await proposeAndAccept(
-        created,
-        withInvite(headersFor(CLIENT_A), created.admin_invite.token),
-      );
-      expect(accept?.timestamp).toBe(stored.resolved_at);
+      const doc = await propose({ byAlice: true });
+      await doc.respond('accept');
+      const accept = await doc.readAccept();
+      expect(accept?.timestamp).toBe(doc.stored().resolved_at);
       expect(accept?.actor).toEqual({ client_id: CLIENT_A.id, display_name: 'Alice' });
+    });
+
+    test('still names the accepter after the accept is undone', async () => {
+      const doc = await propose();
+      await doc.respond('accept');
+      const resolvedAt = doc.stored().resolved_at;
+      await doc.respond('reopen');
+      const accept = await doc.readAccept();
+      expect(accept?.actor).toEqual({ client_id: CLIENT_A.id, display_name: 'Alice' });
+      // Only the commit's whole seconds are left once the row is open again.
+      expect(Math.abs((accept?.timestamp ?? 0) - resolvedAt)).toBeLessThan(2000);
+    });
+
+    test('stored as the proposal commit, names the accepter until undone and nobody after', async () => {
+      const doc = await propose();
+      await acceptByFastForward(doc);
+      const accept = await doc.readAccept();
+      expect(accept?.timestamp).toBe(doc.stored().resolved_at);
+      expect(accept?.actor).toEqual({ client_id: null, display_name: 'Alice' });
+
+      await doc.respond('reopen');
+      expect((await doc.readAccept())?.actor).toEqual({ client_id: null, display_name: null });
     });
   });
 

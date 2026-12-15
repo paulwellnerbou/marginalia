@@ -579,8 +579,8 @@ export class GitStore {
    * The newest commit on main that accepted `proposalId`, if there is one
    * within `depth` commits of the head.
    *
-   * Every way an accept lands — fast-forward, iso-git's three-way merge
-   * and the native merge-file fallback — puts a commit on main whose
+   * Every way an accept lands — as is, through iso-git's three-way merge
+   * or the native merge-file fallback — puts a commit on main whose
    * message carries the proposal's `X-Marginalia-Proposal-ID` trailer,
    * so the trailer is the one signal common to all three. Bounded
    * because a proposal that never landed would otherwise cost a walk of
@@ -961,8 +961,8 @@ export class GitStore {
         timestamp: ts,
         timezoneOffset: 0,
       };
-      // Subject is pre-styled as `accept-proposal:` so a FF accept lands
-      // a commit `parseHistoryAction` (routes/documents.ts) recognizes.
+      // An accept that needs no merge commits under this same message
+      // (`acceptMessage`), so the subject already is the accept's.
       // The rationale (proposal opener body) is embedded in the commit
       // body so accepted proposals leave a self-describing entry in the
       // git log — and so editing the rationale after accept/reject would
@@ -1007,7 +1007,10 @@ export class GitStore {
     });
   }
 
-  /** Merge the proposal branch into main. FF when possible, 3-way otherwise. */
+  /**
+   * Put the proposal on main in a commit by the accepter: as is when main
+   * has not moved since it was written, 3-way merged otherwise.
+   */
   async mergeProposalBranch(
     doc: DocLocator,
     proposalId: string,
@@ -1031,21 +1034,39 @@ export class GitStore {
       const mainBefore = await git.resolveRef({ fs, dir, ref: 'main' });
       const sourceBefore = this.read(doc);
       try {
-        // FF default. `fastForward: false` would let the merge commit
-        // carry a fresh subject, but iso-git's recursive merge isn't
-        // implemented — a forced merge commit creates the multi-base
-        // history that breaks the next accept with MergeNotSupportedError.
-        const result = (await git.merge({
-          fs,
-          dir,
-          ours: 'main',
-          theirs: refName,
-          author,
-          message,
-        })) as { oid?: string; alreadyMerged?: boolean; fastForward?: boolean };
-        const oid = result.oid ?? (await git.resolveRef({ fs, dir, ref: 'main' }));
-        // iso-git's merge advances the ref without updating the working
-        // tree; checkout so `read()` reflects the merged file.
+        const tipOid = await git.resolveRef({ fs, dir, ref: refName });
+        if (await isAcceptAtTip(dir, proposalId, mainBefore, tipOid)) {
+          return { ok: true, oid: mainBefore };
+        }
+        const { commit: tip } = await git.readCommit({ fs, dir, oid: tipOid });
+        let oid: string;
+        if (tip.parent[0] === mainBefore) {
+          // A fast-forward would do, but it makes the proposer's commit the
+          // accept, and then only the database knows who accepted and when.
+          // One parent keeps it out of the web of merges iso-git has to find
+          // a single merge base in.
+          oid = await git.commit({
+            fs,
+            dir,
+            ref: 'refs/heads/main',
+            message: acceptMessage(proposalId, identity.clientId, tip.message),
+            author,
+            tree: tip.tree,
+            parent: [mainBefore],
+          });
+        } else {
+          const result = await git.merge({
+            fs,
+            dir,
+            ours: 'main',
+            theirs: refName,
+            author,
+            message,
+          });
+          oid = result.oid ?? (await git.resolveRef({ fs, dir, ref: 'main' }));
+        }
+        // Both advance the ref without updating the working tree; checkout
+        // so `read()` reflects the accepted file.
         await checkoutMovedMain(dir, this.filename(doc.format), mainBefore, sourceBefore);
         this.noteWriteForMaintenance(doc.uid);
         return { ok: true, oid };
@@ -1093,6 +1114,22 @@ export class GitStore {
         throw err;
       }
     });
+  }
+
+  /**
+   * Whether `oid` is a commit the proposal itself was written as, in its
+   * current or an earlier version, rather than one an accept wrote.
+   */
+  async isProposalCommit(doc: DocLocator, proposalId: string, oid: string): Promise<boolean> {
+    const dir = this.repoDir(doc.uid);
+    for (const ref of [proposalRef(proposalId), `refs/proposals-original/${proposalId}/${oid}`]) {
+      try {
+        if ((await git.resolveRef({ fs, dir, ref })) === oid) return true;
+      } catch {
+        // No such ref.
+      }
+    }
+    return false;
   }
 
   /** Delete the proposal's ref. No-op if it's already gone. */
@@ -1144,7 +1181,7 @@ export class GitStore {
         return 'absent';
       }
       const mainOid = await git.resolveRef({ fs, dir, ref: 'main' });
-      if (tipOid === mainOid) return 'merged';
+      if (await isAcceptAtTip(dir, proposalId, mainOid, tipOid)) return 'merged';
       try {
         await git.merge({
           fs,
@@ -1355,10 +1392,12 @@ export class GitStore {
     } catch {
       return { ok: false, reason: 'absent' };
     }
-    if (tipOid === mainOid) return { ok: false, reason: 'merged' };
 
     let baseOid: string | undefined;
     try {
+      if (await isAcceptAtTip(dir, proposalId, mainOid, tipOid)) {
+        return { ok: false, reason: 'merged' };
+      }
       const { commit } = await git.readCommit({ fs, dir, oid: tipOid });
       baseOid = commit.parent[0];
     } catch {
@@ -1378,6 +1417,45 @@ export class GitStore {
 
 function proposalRef(proposalId: string): string {
   return `refs/proposals/${proposalId}`;
+}
+
+/**
+ * Whether main's tip is the accept of the proposal as it stands. An accept
+ * is committed before the database records it, so one cut short in between
+ * leaves a proposal open whose change is already in. The first check covers
+ * accepts stored as the proposal's own commit.
+ */
+async function isAcceptAtTip(
+  dir: string,
+  proposalId: string,
+  mainOid: string,
+  tipOid: string,
+): Promise<boolean> {
+  if (mainOid === tipOid) return true;
+  const { commit: main } = await git.readCommit({ fs, dir, oid: mainOid });
+  if (!main.message.startsWith(`accept-proposal: ${proposalId}\n`)) return false;
+  const { commit: tip } = await git.readCommit({ fs, dir, oid: tipOid });
+  return main.tree === tip.tree && main.parent[0] === tip.parent[0];
+}
+
+/**
+ * The proposal commit's message with the accepter in place of the proposer.
+ * The rationale in it is free text, and the first trailer found counts, so
+ * lines posing as trailers are dropped.
+ */
+function acceptMessage(proposalId: string, clientId: string, proposalMessage: string): string {
+  const rationale = proposalMessage
+    .split('\n')
+    .slice(1)
+    .filter((line) => !line.trim().startsWith('X-Marginalia-'))
+    .join('\n')
+    .trim();
+  return (
+    `accept-proposal: ${proposalId}\n\n` +
+    (rationale ? `${rationale}\n\n` : '') +
+    `X-Marginalia-Client-ID: ${clientId}\n` +
+    `X-Marginalia-Proposal-ID: ${proposalId}\n`
+  );
 }
 
 export type MergeProposalResult =

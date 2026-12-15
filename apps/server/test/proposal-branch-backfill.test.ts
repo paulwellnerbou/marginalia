@@ -134,9 +134,8 @@ describe('backfillProposalBranches', () => {
     expect(row.base_oid).toBe(mainOid);
 
     // The branch commit must be authored by the proposal's author
-    // (`seed`) — not by a hard-coded backfill identity. Otherwise a
-    // FF accept would attribute the resulting `accept-proposal:` history
-    // entry to the wrong user.
+    // (`seed`) — not by a hard-coded backfill identity, so the repo
+    // records who proposed it.
     const tipOid = await git.resolveRef({
       fs,
       dir: store.repoDir('doc-1'),
