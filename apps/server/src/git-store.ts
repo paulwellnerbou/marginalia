@@ -1431,6 +1431,7 @@ async function isAcceptAtTip(
   if (mainOid === tipOid) return true;
   const { commit: main } = await git.readCommit({ fs, dir, oid: mainOid });
   if (!main.message.startsWith(`accept-proposal: ${proposalId}\n`)) return false;
+  if (main.parent[1] === tipOid) return true;
   const { commit: tip } = await git.readCommit({ fs, dir, oid: tipOid });
   return main.tree === tip.tree && main.parent[0] === tip.parent[0];
 }

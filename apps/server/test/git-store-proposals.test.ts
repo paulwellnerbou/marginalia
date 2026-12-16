@@ -420,6 +420,18 @@ Para C baseline.
     // main's tip is p2's accept.
     expect(await store.proposalMergeStatus(doc, 'p2')).toBe('merged');
     expect(await store.proposalMergeStatus(doc, 'p3')).toBe('conflict');
+
+    // Main has moved since p1 was written, so its accept is a merge commit.
+    expect(await store.mergeProposalBranch(doc, 'p1', author)).toMatchObject({ ok: true });
+    expect(await store.proposalMergeStatus(doc, 'p1')).toBe('merged');
+    expect(await store.previewProposalMergeWithGit(doc, 'p1')).toEqual({
+      ok: false,
+      reason: 'merged',
+    });
+
+    const revised = store.read(doc).replace('Para A from p1.', 'Para A revised.');
+    await store.createProposalBranch(doc, await mainOid(), 'p1', revised, author);
+    expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
   });
 
   /**
@@ -525,7 +537,13 @@ Para C baseline.
 
     const acceptedRewrite = await store.mergeProposalBranch(doc, 'p2', author);
     expect(acceptedRewrite.ok).toBe(true);
-    expect(await mainOid()).toBe(newP2Tip);
+    const { commit: accept } = await git.readCommit({
+      fs,
+      dir: store.repoDir(doc.uid),
+      oid: await mainOid(),
+    });
+    expect(accept.parent).toEqual([beforePreviewOid]);
+    expect(accept.tree).toBe(commit.tree);
     expect(store.read(doc)).toBe(preview.after);
   });
 
