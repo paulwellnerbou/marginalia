@@ -7,11 +7,13 @@ import {
   staticRows,
 } from './rowPresence.js';
 
-/** Matches the `ic-list-row-enter` / `-exit` keyframes in app.css. */
+/** Matches the `ic-list-row-*` and `ic-column-card-*` animations in app.css. */
 export const ROW_PRESENCE_MS = 280;
 
-/** See `maxAnimated` in rowPresence.ts. */
 const MAX_ANIMATED_ROWS = 4;
+
+/** How long to wait for a paint that a hidden tab may never do. */
+const FIRST_PAINT_TIMEOUT_MS = 1000;
 
 export interface RowPresenceOptions {
   /**
@@ -20,6 +22,8 @@ export interface RowPresenceOptions {
    */
   resetToken: unknown;
   instantKey?: string | null;
+  /** See `maxAnimated` in rowPresence.ts. */
+  maxAnimated?: number;
 }
 
 /**
@@ -32,7 +36,7 @@ export interface RowPresenceOptions {
  */
 export function useRowPresence<T extends { id: string }>(
   items: readonly T[],
-  { resetToken, instantKey = null }: RowPresenceOptions,
+  { resetToken, instantKey = null, maxAnimated = MAX_ANIMATED_ROWS }: RowPresenceOptions,
 ): readonly PresenceRow<T>[] {
   const [state, setState] = useState(() => ({
     items,
@@ -46,9 +50,10 @@ export function useRowPresence<T extends { id: string }>(
       prev: state.rows,
       items,
       now: performance.now(),
-      duration: ROW_PRESENCE_MS,
+      // Stamped at the first paint, below.
+      duration: Number.POSITIVE_INFINITY,
       animate: state.resetToken === resetToken && !prefersReducedMotion(),
-      maxAnimated: MAX_ANIMATED_ROWS,
+      maxAnimated,
       instantKey,
     });
     setState({ items, resetToken, rows });
@@ -57,18 +62,36 @@ export function useRowPresence<T extends { id: string }>(
   // A timer, not `animationend`: a hidden tab or a frozen compositor never
   // finishes the animation, and a ghost must not outstay it.
   useEffect(() => {
-    let next = Number.POSITIVE_INFINITY;
-    for (const row of rows) if (row.phase !== null) next = Math.min(next, row.until);
-    if (next === Number.POSITIVE_INFINITY) return;
-    const timer = window.setTimeout(
-      () =>
-        setState((s) => {
-          const settled = settlePresence(s.rows, performance.now());
-          return settled === s.rows ? s : { ...s, rows: settled };
-        }),
-      Math.max(0, next - performance.now()) + 16,
-    );
-    return () => window.clearTimeout(timer);
+    if (!rows.some((row) => row.phase !== null)) return;
+    let timer = 0;
+    // Deadlines count from the first frame, as the animations do: a slow
+    // render would otherwise use them up before anything is on screen. Written
+    // in place because a state update would render every card again for it.
+    const start = () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+      const now = performance.now();
+      let next = Number.POSITIVE_INFINITY;
+      for (const row of rows) {
+        if (row.phase === null) continue;
+        if (row.until === Number.POSITIVE_INFINITY) row.until = now + ROW_PRESENCE_MS;
+        next = Math.min(next, row.until);
+      }
+      timer = window.setTimeout(
+        () =>
+          setState((s) => {
+            const settled = settlePresence(s.rows, performance.now());
+            return settled === s.rows ? s : { ...s, rows: settled };
+          }),
+        Math.max(0, next - now) + 16,
+      );
+    };
+    const frame = window.requestAnimationFrame(start);
+    timer = window.setTimeout(start, FIRST_PAINT_TIMEOUT_MS);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
   }, [rows]);
 
   return rows;
@@ -104,7 +127,7 @@ export function PresenceRowFrame({
  * expanded card whose collapse entry went with the thread, a resolved badge
  * — would change its height mid-animation.
  */
-const FreezeWhileLeaving = memo(
+export const FreezeWhileLeaving = memo(
   function FreezeWhileLeaving({ children }: { children: ReactNode; leaving: boolean }) {
     return children;
   },

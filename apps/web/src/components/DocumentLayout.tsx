@@ -3166,6 +3166,9 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
     chapterIndex,
   ]);
 
+  /** Names the part of the document `commentSurfaceThreads` is narrowed to. */
+  const commentScopeKey = `${chapterReading ? chapterIndex : ''}|${[...sectionFilter].join(' ')}`;
+
   /**
    * Highlights share only the resolved half of that filter. A section
    * the filter excludes is held collapsed in the document, so its marks
@@ -3968,6 +3971,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
                         <InlineCommentsLayer
                           uid={doc.uid}
                           threads={commentSurfaceThreads}
+                          scopeKey={commentScopeKey}
                           docHtml={liveRendered.html}
                           docElementRef={docRef}
                           scrollContainerRef={docScrollRef}

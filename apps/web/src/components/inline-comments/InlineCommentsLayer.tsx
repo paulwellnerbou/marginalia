@@ -18,6 +18,7 @@ import {
   reconcileThreadCollapseState,
   type ThreadCollapseState,
 } from '../threadCollapseState.js';
+import { type CardPlacement, cardVisualTop } from './cardPlacement.js';
 import { InlineCommentsToolbar } from './InlineCommentsToolbar.js';
 import { InlineComposer } from './InlineComposer.js';
 import { InlineThreadCard } from './InlineThreadCard.js';
@@ -27,13 +28,21 @@ import {
   threadLinks,
   threadsById,
 } from './inlineUtils.js';
+import type { PresencePhase } from './rowPresence.js';
 import { computeAnchoredThreadNesting, nestedThreadsOf } from './threadNesting.js';
 import { type ThreadRefApi, threadRefIndex } from './threadRefs.js';
+import { useCardGlide } from './useCardGlide.js';
+import { FreezeWhileLeaving, useRowPresence } from './useRowPresence.js';
 
 interface Props {
   uid: string;
   /** Already filtered for visibility by the layout — every thread here gets a card. */
   threads: Thread[];
+  /**
+   * Changes whenever `threads` is narrowed to another part of the document.
+   * The text moves along with the cards then, so they swap without animating.
+   */
+  scopeKey: string;
   docHtml: string;
   docElementRef: RefObject<HTMLElement | null>;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
@@ -112,7 +121,7 @@ interface RenderItem {
   section?: AnchorSection | null;
 }
 
-const PENDING_ID = '__pending__';
+const PENDING_ID_PREFIX = '__pending__';
 const STACK_GAP_PX = 8;
 
 /**
@@ -162,6 +171,7 @@ interface GlobalState {
 export function InlineCommentsLayer({
   uid,
   threads,
+  scopeKey,
   docHtml,
   docElementRef,
   scrollContainerRef,
@@ -284,6 +294,17 @@ export function InlineCommentsLayer({
   }, [sorted]);
 
   /**
+   * Each draft gets an id of its own. One shared by all would hand a new
+   * draft the composer still fading out from the last, which has already
+   * spent its autofocus. Moving an open draft to another anchor keeps its id.
+   */
+  const drafting = canComment && pendingAnchor !== null;
+  const [draft, setDraft] = useState({ open: drafting, count: 0 });
+  const draftCount = drafting && !draft.open ? draft.count + 1 : draft.count;
+  if (drafting !== draft.open) setDraft({ open: drafting, count: draftCount });
+  const pendingId = `${PENDING_ID_PREFIX}${draftCount}`;
+
+  /**
    * Render order — same document ordering as `sorted`, plus the
    * pending composer (if any) inserted at its anchor's position.
    * The sticky/epoch state machine assumes monotonically increasing
@@ -309,7 +330,7 @@ export function InlineCommentsLayer({
           (pendingBlockIndex === s.blockIndex && pendingStartOffset < s.startOffset),
       );
       const pendingItem: RenderItem = {
-        id: PENDING_ID,
+        id: pendingId,
         blockId: pendingAnchor.block_id,
         quote: pendingAnchor.quote,
         section: pendingAnchor,
@@ -318,7 +339,23 @@ export function InlineCommentsLayer({
       else items.splice(insertAt, 0, pendingItem);
     }
     return items;
-  }, [sorted, canComment, pendingAnchor, blockOrder]);
+  }, [sorted, canComment, pendingAnchor, pendingId, blockOrder]);
+
+  /**
+   * `renderItems` plus the cards still fading out. Leaving cards take no part
+   * in the layout below; they hold the place they were last painted at.
+   * No cap on how many animate: off-screen cards are culled, so revealing a
+   * long archive still only moves what is in view.
+   */
+  const resetToken = `${scopeKey}|${open}`;
+  const rows = useRowPresence(renderItems, {
+    resetToken,
+    maxAnimated: Number.POSITIVE_INFINITY,
+  });
+  const itemIndex = useMemo(
+    () => new Map(renderItems.map((item, k) => [item.id, k])),
+    [renderItems],
+  );
 
   /**
    * The thread most recently navigated to (toolbar arrows, card jump
@@ -366,6 +403,10 @@ export function InlineCommentsLayer({
   const cardEls = useRef<Map<string, HTMLDivElement>>(new Map());
   const cardHeights = useRef<Map<string, number>>(new Map());
   const naturalTops = useRef<Map<string, number>>(new Map());
+  /** Cards whose natural top is a made-up spot below the rest. */
+  const unanchoredIds = useRef<ReadonlySet<string>>(new Set());
+  /** Where the last commit put each card, which is where a leaving one stays. */
+  const committedPlacements = useRef<ReadonlyMap<string, CardPlacement>>(new Map());
   const observerRef = useRef<ResizeObserver | null>(null);
   const hasTrackedColumnOpen = useRef(false);
   const columnWidthTransitioning = useRef(false);
@@ -554,6 +595,7 @@ export function InlineCommentsLayer({
     // Second pass: stack any unanchored / orphaned items beneath the
     // last anchored card in document order, so they don't all collide
     // at scroll-y=0 with each other or with anchored content.
+    unanchoredIds.current = new Set(unanchored.map((item) => item.id));
     let orphanY = maxBottom + STACK_GAP_PX;
     for (const { id, height } of unanchored) {
       const prev = naturalTops.current.get(id);
@@ -923,7 +965,7 @@ export function InlineCommentsLayer({
   // which risked stale closures after identity / displayName updates
   // re-bind the parent's callbacks.
   function renderCardById(id: string): ReactNode {
-    if (id === PENDING_ID) {
+    if (id === pendingId) {
       if (!pendingAnchor || !canComment) return null;
       return (
         <div className="ic-card ic-card-pending">
@@ -1008,7 +1050,7 @@ export function InlineCommentsLayer({
     );
   }
 
-  const showEmpty = sorted.length === 0 && !pendingAnchor;
+  const showEmpty = rows.length === 0 && !pendingAnchor;
   const minHeight = Math.max(columnHeight, stackingEnabled ? 0 : noStackLayout.totalHeight);
 
   /*
@@ -1023,6 +1065,120 @@ export function InlineCommentsLayer({
   const focusedCardId = focusedThread
     ? (nesting.parentOf.get(focusedThread.threadId) ?? focusedThread.threadId)
     : null;
+
+  function placeCard(id: string, k: number, phase: PresencePhase): CardPlacement {
+    const naturalTop = orderedMetrics.anchors[k] ?? 0;
+    const cardHeight = orderedMetrics.heights[k] ?? 96;
+    const anchor = unanchoredIds.current.has(id) ? null : naturalTop;
+    const { epoch, isSticky } = globalState;
+
+    let containerTop: number;
+    let containerHeight: number;
+    let stickyTop: number | null = null;
+
+    if (!stackingEnabled) {
+      // No sticky behaviour: card sits at its anchor (or pushed
+      // down by the previous card if they would overlap) and
+      // scrolls with the document.
+      containerTop = noStackLayout.tops[k] ?? naturalTop;
+      containerHeight = cardHeight;
+    } else if (k < epoch) {
+      // Card has already passed its anchor and landed. We add the
+      // sticky top-pad to the landed scroll-y so the transition
+      // out of the SCROLLING phase is continuous (the card sat at
+      // viewport-y=stickyTopPad while sticky and stays at the
+      // same screen position when it lands).
+      containerTop = naturalTop + stickyTopPad;
+      containerHeight = cardHeight;
+    } else if (isSticky) {
+      // Stacked phase for the current stack [epoch..N-1].
+      //   container.top    = phaseStart + T
+      //   container.height = phaseEnd  - phaseStart + cardHeight
+      // chosen so the inner sticks at viewport-y = T from
+      // scrollTop=phaseStart and disengages at scrollTop=phaseEnd.
+      const T = stackOffset(k, epoch);
+      const phaseStart =
+        epoch === 0
+          ? 0
+          : (orderedMetrics.anchors[epoch - 1] ?? 0) +
+            (orderedMetrics.heights[epoch - 1] ?? 96) +
+            STACK_GAP_PX;
+      const phaseEnd = orderedMetrics.anchors[epoch] ?? naturalTop;
+      containerTop = phaseStart + T;
+      containerHeight = Math.max(phaseEnd - phaseStart + cardHeight, cardHeight);
+      stickyTop = T;
+    } else {
+      // Scrolling phase: cards in [epoch..N-1] ride the document
+      // with their stacked offsets between anchor[epoch] and the
+      // moment card_epoch leaves the viewport.
+      const T = stackOffset(k, epoch);
+      containerTop = (orderedMetrics.anchors[epoch] ?? 0) + T;
+      containerHeight = cardHeight;
+    }
+
+    // The composer is the one card that has to be on screen — it
+    // is autofocused and about to be typed into. Its turn in the
+    // stack comes after every card anchored above it, so a block
+    // a few paragraphs into a commented run puts it below the
+    // fold while the text it quotes is in plain view, leaving the
+    // right pane's copy as the only visible one. Lift it out of
+    // the pile in that case; the other cards can afford to be
+    // scrolled away from, and the draft is gone again on post or
+    // cancel.
+    let lifted = false;
+    if (id === pendingId && viewport.height > 0) {
+      const cardTop = cardVisualTop(
+        {
+          top: containerTop,
+          slotHeight: containerHeight,
+          cardHeight,
+          stickyTop,
+          lifted,
+          anchor,
+          phase,
+        },
+        viewport.top,
+      );
+      const highest = viewport.top + stickyTopPad;
+      const lowest = Math.max(highest, viewport.top + viewport.height - cardHeight - STACK_GAP_PX);
+      const clamped = Math.min(Math.max(cardTop, highest), lowest);
+      if (Math.abs(clamped - cardTop) > 0.5) {
+        containerTop = clamped;
+        containerHeight = cardHeight;
+        stickyTop = null;
+        lifted = true;
+      }
+    }
+
+    return {
+      top: containerTop,
+      slotHeight: containerHeight,
+      cardHeight,
+      stickyTop,
+      lifted,
+      anchor,
+      phase,
+    };
+  }
+
+  const placements = new Map<string, CardPlacement>();
+  for (const { key: id, phase } of rows) {
+    const k = itemIndex.get(id);
+    if (k !== undefined) {
+      placements.set(id, placeCard(id, k, phase));
+      continue;
+    }
+    const last = committedPlacements.current.get(id);
+    if (last) placements.set(id, { ...last, phase });
+  }
+  useCardGlide({
+    placements,
+    committed: committedPlacements,
+    resetToken,
+    excludeId: pendingId,
+    cardEls,
+    scrollContainerRef,
+  });
 
   return (
     <aside
@@ -1055,90 +1211,9 @@ export function InlineCommentsLayer({
       />
       <div className="ic-column-clip" aria-hidden={!open}>
         <div className="ic-column-content" style={{ inlineSize: `${openColumnWidth}px` }}>
-          {renderItems.map((item, k) => {
-            const naturalTop = orderedMetrics.anchors[k] ?? 0;
-            const cardHeight = orderedMetrics.heights[k] ?? 96;
-            const { epoch, isSticky } = globalState;
-
-            let containerTop: number;
-            let containerHeight: number;
-            let useSticky: boolean;
-            let stickyTop = 0;
-
-            if (!stackingEnabled) {
-              // No sticky behaviour: card sits at its anchor (or pushed
-              // down by the previous card if they would overlap) and
-              // scrolls with the document.
-              containerTop = noStackLayout.tops[k] ?? naturalTop;
-              containerHeight = cardHeight;
-              useSticky = false;
-            } else if (k < epoch) {
-              // Card has already passed its anchor and landed. We add the
-              // sticky top-pad to the landed scroll-y so the transition
-              // out of the SCROLLING phase is continuous (the card sat at
-              // viewport-y=stickyTopPad while sticky and stays at the
-              // same screen position when it lands).
-              containerTop = naturalTop + stickyTopPad;
-              containerHeight = cardHeight;
-              useSticky = false;
-            } else if (isSticky) {
-              // Stacked phase for the current stack [epoch..N-1].
-              //   container.top    = phaseStart + T
-              //   container.height = phaseEnd  - phaseStart + cardHeight
-              // chosen so the inner sticks at viewport-y = T from
-              // scrollTop=phaseStart and disengages at scrollTop=phaseEnd.
-              const T = stackOffset(k, epoch);
-              const phaseStart =
-                epoch === 0
-                  ? 0
-                  : (orderedMetrics.anchors[epoch - 1] ?? 0) +
-                    (orderedMetrics.heights[epoch - 1] ?? 96) +
-                    STACK_GAP_PX;
-              const phaseEnd = orderedMetrics.anchors[epoch] ?? naturalTop;
-              containerTop = phaseStart + T;
-              containerHeight = Math.max(phaseEnd - phaseStart + cardHeight, cardHeight);
-              stickyTop = T;
-              useSticky = true;
-            } else {
-              // Scrolling phase: cards in [epoch..N-1] ride the document
-              // with their stacked offsets between anchor[epoch] and the
-              // moment card_epoch leaves the viewport.
-              const T = stackOffset(k, epoch);
-              containerTop = (orderedMetrics.anchors[epoch] ?? 0) + T;
-              containerHeight = cardHeight;
-              useSticky = false;
-            }
-
-            // The composer is the one card that has to be on screen — it
-            // is autofocused and about to be typed into. Its turn in the
-            // stack comes after every card anchored above it, so a block
-            // a few paragraphs into a commented run puts it below the
-            // fold while the text it quotes is in plain view, leaving the
-            // right pane's copy as the only visible one. Lift it out of
-            // the pile in that case; the other cards can afford to be
-            // scrolled away from, and the draft is gone again on post or
-            // cancel.
-            let lifted = false;
-            if (item.id === PENDING_ID && viewport.height > 0) {
-              const cardTop = useSticky
-                ? Math.min(
-                    Math.max(containerTop, viewport.top + stickyTop),
-                    containerTop + containerHeight - cardHeight,
-                  )
-                : containerTop;
-              const highest = viewport.top + stickyTopPad;
-              const lowest = Math.max(
-                highest,
-                viewport.top + viewport.height - cardHeight - STACK_GAP_PX,
-              );
-              const clamped = Math.min(Math.max(cardTop, highest), lowest);
-              if (Math.abs(clamped - cardTop) > 0.5) {
-                containerTop = clamped;
-                containerHeight = cardHeight;
-                useSticky = false;
-                lifted = true;
-              }
-            }
+          {rows.map(({ key: id, phase }) => {
+            const placement = placements.get(id);
+            if (!placement) return null;
 
             /*
              * Skip cards well outside the visible band. A card is a heavy
@@ -1156,28 +1231,32 @@ export function InlineCommentsLayer({
              */
             const offscreen =
               viewport.height > 0 &&
-              item.id !== PENDING_ID &&
-              item.id !== focusedCardId &&
-              (containerTop + containerHeight < viewport.top - CARD_CULL_MARGIN_PX ||
-                containerTop > viewport.top + viewport.height + CARD_CULL_MARGIN_PX);
+              id !== pendingId &&
+              id !== focusedCardId &&
+              (placement.top + placement.slotHeight < viewport.top - CARD_CULL_MARGIN_PX ||
+                placement.top > viewport.top + viewport.height + CARD_CULL_MARGIN_PX);
             if (offscreen) return null;
 
             return (
               <div
-                key={item.id}
-                className={`ic-anchor-slot${lifted ? ' ic-anchor-slot-lifted' : ''}`}
-                style={{ top: `${containerTop}px`, height: `${containerHeight}px` }}
+                key={id}
+                className={`ic-anchor-slot${placement.lifted ? ' ic-anchor-slot-lifted' : ''}`}
+                data-presence={phase ?? undefined}
+                inert={phase === 'exit'}
+                style={{ top: `${placement.top}px`, height: `${placement.slotHeight}px` }}
               >
                 <div
-                  ref={getRefCallback(item.id)}
+                  ref={getRefCallback(id)}
                   className="ic-sticky-card"
                   style={
-                    useSticky
-                      ? { position: 'sticky', top: `${stickyTop}px` }
-                      : { position: 'static' }
+                    placement.stickyTop === null
+                      ? { position: 'static' }
+                      : { position: 'sticky', top: `${placement.stickyTop}px` }
                   }
                 >
-                  {renderCardById(item.id)}
+                  <FreezeWhileLeaving leaving={phase === 'exit'}>
+                    {renderCardById(id)}
+                  </FreezeWhileLeaving>
                 </div>
               </div>
             );

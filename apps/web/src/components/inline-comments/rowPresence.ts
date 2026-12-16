@@ -15,7 +15,10 @@ export interface PresenceRow<T> {
   key: string;
   item: T;
   phase: PresencePhase;
-  /** When the row's animation ends, on the `performance.now()` clock. */
+  /**
+   * When the row's animation ends, on the `performance.now()` clock.
+   * Infinity until the animation has started.
+   */
   until: number;
 }
 
