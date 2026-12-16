@@ -251,6 +251,20 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
       expect(await box.evaluate((el) => document.activeElement === el)).toBe(true);
     });
 
+    test('a second draft replaces the first and keeps its text', async () => {
+      await open();
+      await record('draft');
+      await page.keyboard.type('Half written');
+      await page.evaluate(() => (window as unknown as Hooked).column.draft());
+      expect(await page.locator('.ic-card-pending').count()).toBe(2);
+      await page.waitForTimeout(500);
+      expect(await page.locator('.ic-card-pending').count()).toBe(1);
+      await page.keyboard.type(', then finished');
+      expect(await page.locator('.ic-card-pending textarea').inputValue()).toBe(
+        'Half written, then finished',
+      );
+    });
+
     test('a busy page delays the fade instead of skipping it', async () => {
       await open();
       const seen = await page.evaluate(async () => {

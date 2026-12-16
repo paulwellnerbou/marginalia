@@ -122,6 +122,25 @@ export function PresenceRowFrame({
 }
 
 /**
+ * The wrapper for something that floats over the page rather than in a list:
+ * it adds no box of its own, and the stylesheet animates its child.
+ */
+export function PresenceOverlay({
+  phase,
+  children,
+}: {
+  phase: PresencePhase;
+  children: ReactNode;
+}) {
+  const leaving = phase === 'exit';
+  return (
+    <div className="presence-overlay" data-presence={phase ?? undefined} inert={leaving}>
+      <FreezeWhileLeaving leaving={leaving}>{children}</FreezeWhileLeaving>
+    </div>
+  );
+}
+
+/**
  * Holds a leaving row's last rendering. The thread behind it may already be
  * deleted or filtered away, and re-rendering it from what is left — an
  * expanded card whose collapse entry went with the thread, a resolved badge

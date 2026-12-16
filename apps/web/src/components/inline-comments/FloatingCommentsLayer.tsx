@@ -22,6 +22,7 @@ import { computeAnchoredThreadNesting, nestedThreadsOf } from './threadNesting.j
 import { type ThreadRefApi, threadRefIndex } from './threadRefs.js';
 import { useFloatingCardDrag } from './useFloatingCardDrag.js';
 import { useFloatingCardPlacement } from './useFloatingCardPlacement.js';
+import { PresenceOverlay, useRowPresence } from './useRowPresence.js';
 
 interface Props {
   uid: string;
@@ -103,7 +104,13 @@ export function FloatingCommentsLayer({
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [cardEl, setCardEl] = useState<HTMLDivElement | null>(null);
+  const [cardNode, setCardNode] = useState<HTMLDivElement | null>(null);
+  // A closed window stays mounted while it fades; it is not the open one.
+  const cardEl = openId !== null && cardNode?.dataset.cardId === openId ? cardNode : null;
+  const cardRef = useCallback((el: HTMLDivElement) => {
+    setCardNode(el);
+    return () => setCardNode((cur) => (cur === el ? null : cur));
+  }, []);
   const [flash, setFlash] = useState<{ id: string; phase: 'a' | 'b' } | null>(null);
   // Seeded with the current nonce so remounting (mode toggle) doesn't
   // replay a focus signal that was already handled before the switch.
@@ -127,6 +134,11 @@ export function FloatingCommentsLayer({
   );
 
   const openThread = openId ? (byId.get(openId) ?? null) : null;
+  const windowId = openThread?.id ?? null;
+  const windows = useRowPresence(
+    useMemo(() => (windowId ? [{ id: windowId }] : []), [windowId]),
+    { resetToken: null },
+  );
 
   /**
    * A composer inside the card holds unsent text. Every implicit close
@@ -181,7 +193,8 @@ export function FloatingCommentsLayer({
   }, [threads, cardIdFor]);
 
   // Focus signal from DocumentLayout — highlight clicks, activity list,
-  // deep links, toolbar navigation. Opens the popover and flashes it.
+  // deep links, toolbar navigation. Opens the popover, or flashes it if it
+  // is open already.
   // While a draft is being written the signal is consumed but ignored:
   // retargeting the popover slot would silently destroy the draft.
   useEffect(() => {
@@ -197,8 +210,12 @@ export function FloatingCommentsLayer({
     const cardId = cardIdFor(focusedThread.threadId);
     setOpenId(cardId);
     if (focusedThread.scroll) scrollToCardPending.current = true;
-    setFlash({ id: cardId, phase: focusedThread.nonce % 2 === 0 ? 'b' : 'a' });
-  }, [focusedThread, threads, pendingAnchor, cardHasDraftText, cardIdFor]);
+    // A window that is only now opening draws the eye by itself, and the
+    // flash would repaint it on every frame of its growing.
+    if (cardId === openId) {
+      setFlash({ id: cardId, phase: focusedThread.nonce % 2 === 0 ? 'b' : 'a' });
+    }
+  }, [focusedThread, threads, pendingAnchor, cardHasDraftText, cardIdFor, openId]);
 
   // Separate from the focus effect: that one re-runs on openId changes,
   // and its cleanup would cancel the timer before the flash ends.
@@ -425,34 +442,48 @@ export function FloatingCommentsLayer({
     );
   }
 
+  function renderWindow(thread: Thread): ReactNode {
+    return (
+      <div
+        ref={cardRef}
+        className={`ic-float-card${drag.dragging ? ' ic-float-card-dragging' : ''}`}
+        role="dialog"
+        aria-label="Comment thread"
+        tabIndex={-1}
+        data-card-id={thread.id}
+        data-placed={pos ? '' : undefined}
+        style={
+          pos
+            ? {
+                top: `${pos.top + drag.offset.dy}px`,
+                left: `${pos.left + drag.offset.dx}px`,
+                transformOrigin: pos.origin,
+              }
+            : { top: 0, left: 0, visibility: 'hidden' }
+        }
+      >
+        <FloatingCardGrip drag={drag} label="Move this comment card" />
+        <button
+          type="button"
+          className="ic-float-close"
+          onClick={close}
+          aria-label="Close comment thread"
+          title="Close"
+        >
+          <Cross2Icon aria-hidden="true" />
+        </button>
+        {renderCard(thread, nestedThreadsOf(nesting, thread.id), null)}
+      </div>
+    );
+  }
+
   return (
     <div ref={hostRef} className="ic-float-host">
-      {openThread && (
-        <div
-          ref={setCardEl}
-          className={`ic-float-card${drag.dragging ? ' ic-float-card-dragging' : ''}`}
-          role="dialog"
-          aria-label="Comment thread"
-          tabIndex={-1}
-          style={
-            pos
-              ? { top: `${pos.top + drag.offset.dy}px`, left: `${pos.left + drag.offset.dx}px` }
-              : { top: 0, left: 0, visibility: 'hidden' }
-          }
-        >
-          <FloatingCardGrip drag={drag} label="Move this comment card" />
-          <button
-            type="button"
-            className="ic-float-close"
-            onClick={close}
-            aria-label="Close comment thread"
-            title="Close"
-          >
-            <Cross2Icon aria-hidden="true" />
-          </button>
-          {renderCard(openThread, nestedThreadsOf(nesting, openThread.id), null)}
-        </div>
-      )}
+      {windows.map(({ key, phase }) => (
+        <PresenceOverlay key={key} phase={phase}>
+          {openThread && key === windowId ? renderWindow(openThread) : null}
+        </PresenceOverlay>
+      ))}
     </div>
   );
 }

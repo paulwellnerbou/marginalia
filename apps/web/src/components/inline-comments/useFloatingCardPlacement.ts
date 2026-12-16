@@ -7,6 +7,13 @@ const ORPHAN_VIEW_OFFSET_PX = 16;
 /** Quiet time after the last scroll event before re-checking placement. */
 const SCROLL_SETTLE_MS = 160;
 
+export interface FloatingCardPlace {
+  top: number;
+  left: number;
+  /** The point of the card nearest its anchor, as a `transform-origin`. */
+  origin: string;
+}
+
 export interface FloatingCardPlacementOptions {
   /** The measured card. Placement waits for it. */
   cardEl: HTMLElement | null;
@@ -50,8 +57,8 @@ export function useFloatingCardPlacement({
   resolveAnchorEl,
   resetKey,
   repositionKeys = [],
-}: FloatingCardPlacementOptions): { top: number; left: number } | null {
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+}: FloatingCardPlacementOptions): FloatingCardPlace | null {
+  const [pos, setPos] = useState<(FloatingCardPlace & { placed: unknown }) | null>(null);
   /** Latest placement pass, callable from observers/listeners. */
   const computeRef = useRef<(() => void) | null>(null);
 
@@ -77,12 +84,14 @@ export function useFloatingCardPlacement({
       if (!host || !scroll) return;
       const hostRect = host.getBoundingClientRect();
       const scrollRect = scroll.getBoundingClientRect();
-      const cardRect = cardEl.getBoundingClientRect();
-      if (hostRect.width <= 0 || cardRect.width <= 0) return;
+      // Layout size, not the rect: the card may be mid-way through scaling in.
+      const cardWidth = cardEl.offsetWidth;
+      const cardHeight = cardEl.offsetHeight;
+      if (hostRect.width <= 0 || cardWidth <= 0) return;
       const viewTop = scrollRect.top - hostRect.top;
 
       const anchorEl = resolveAnchorEl();
-      let next: { top: number; left: number };
+      let next: FloatingCardPlace;
       if (anchorEl) {
         const anchorRect = anchorEl.getBoundingClientRect();
         // Paged mode: the card hangs over a still scrollport, so nothing
@@ -101,25 +110,35 @@ export function useFloatingCardPlacement({
           anchorBottom: anchorRect.bottom - hostRect.top,
           anchorLeft: anchorRect.left - hostRect.left,
           hostWidth: hostRect.width,
-          cardWidth: cardRect.width,
-          cardHeight: cardRect.height,
+          cardWidth,
+          cardHeight,
           viewTop,
           viewHeight: scroll.clientHeight,
         });
-        next = { top: placed.top, left: placed.left };
+        const anchorX = anchorRect.left - hostRect.left + anchorRect.width / 2 - placed.left;
+        const originX = Math.min(Math.max(anchorX, 0), cardWidth);
+        next = {
+          top: placed.top,
+          left: placed.left,
+          origin: `${originX}px ${placed.placement === 'above' ? '100%' : '0%'}`,
+        };
       } else {
         // No anchor to hang off (orphaned thread): pin near the top of
         // the current view, centered.
         next = {
           top: Math.max(viewTop + ORPHAN_VIEW_OFFSET_PX, 0),
-          left: Math.max((hostRect.width - cardRect.width) / 2, 0),
+          left: Math.max((hostRect.width - cardWidth) / 2, 0),
+          origin: '50% 0%',
         };
       }
 
       setPos((prev) =>
-        prev && Math.abs(prev.top - next.top) < 0.5 && Math.abs(prev.left - next.left) < 0.5
+        prev &&
+        prev.placed === resetKey &&
+        Math.abs(prev.top - next.top) < 0.5 &&
+        Math.abs(prev.left - next.left) < 0.5
           ? prev
-          : next,
+          : { ...next, placed: resetKey },
       );
     };
 
@@ -203,5 +222,7 @@ export function useFloatingCardPlacement({
     };
   }, [cardEl, scrollContainerRef]);
 
-  return pos;
+  // The reset above only takes hold after a commit. A new card that rendered
+  // at the old position even once would count as placed, and not animate in.
+  return pos && pos.placed === resetKey ? pos : null;
 }

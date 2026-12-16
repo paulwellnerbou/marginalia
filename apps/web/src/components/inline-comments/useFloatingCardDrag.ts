@@ -88,15 +88,15 @@ export function useFloatingCardDrag({
       if (!base || !host || !scroll || !cardEl) return { dx, dy };
       const hostRect = host.getBoundingClientRect();
       const scrollRect = scroll.getBoundingClientRect();
-      const cardRect = cardEl.getBoundingClientRect();
-      if (hostRect.width <= 0 || cardRect.width <= 0) return { dx, dy };
+      const cardWidth = cardEl.offsetWidth;
+      if (hostRect.width <= 0 || cardWidth <= 0) return { dx, dy };
       return clampCardOffset({
         baseTop: base.top,
         baseLeft: base.left,
         dx,
         dy,
-        cardWidth: cardRect.width,
-        cardHeight: cardRect.height,
+        cardWidth,
+        cardHeight: cardEl.offsetHeight,
         hostWidth: hostRect.width,
         viewTop: scrollRect.top - hostRect.top,
         viewHeight: scroll.clientHeight,

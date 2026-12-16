@@ -3,58 +3,14 @@ import { useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { InlineCommentsLayer } from '../../src/components/inline-comments/InlineCommentsLayer.js';
-import type { CommentAnchor, Thread } from '../../src/lib/api.js';
+import type { CommentAnchor } from '../../src/lib/api.js';
+import { anchor, thread } from './thread.js';
 
 const BLOCKS = Array.from({ length: 12 }, (_, i) => `b${i}`);
 const blockRanges = new Map(BLOCKS.map((id, i) => [id, { start: i * 100, end: i * 100 + 50 }]));
 const docHtml = BLOCKS.map(
   (id) => `<p data-block="${id}" style="height:300px;margin:0">Paragraph ${id}</p>`,
 ).join('');
-
-function anchor(block: string): CommentAnchor {
-  return {
-    block_id: block,
-    quote: `Paragraph ${block}`,
-    prefix: '',
-    suffix: '',
-    start_offset: 0,
-    end_offset: 12,
-    heading_path: null,
-    section_index: null,
-    section_index_path: null,
-  };
-}
-
-function thread(id: string, block: string): Thread {
-  return {
-    id,
-    state: 'open',
-    resolution: null,
-    link_status: 'linked',
-    proposal: null,
-    answered_by_thread_ids: [],
-    anchor: anchor(block),
-    capabilities: {
-      reply: true,
-      resolve: true,
-      accept: false,
-      reject: false,
-      repair: false,
-      reopen: false,
-    },
-    comments: [
-      {
-        id: `${id}-c`,
-        body: `Comment ${id}`,
-        created_at: 1,
-        updated_at: 1,
-        author: { client_id: 'reviewer', display_name: 'Reviewer' },
-        capabilities: { edit: false, delete: false, react: false },
-        reactions: [],
-      },
-    ],
-  };
-}
 
 const noop = async () => {};
 const action = async () => ({ ok: true as const });
