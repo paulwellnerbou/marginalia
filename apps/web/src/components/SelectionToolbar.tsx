@@ -1,9 +1,10 @@
 import type { BlockSourceRange } from '@marginalia/renderer/locate-block';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { AnchorSection } from '../lib/anchor-target.js';
 import type { CommentAnchor, DocumentFormat } from '../lib/api.js';
 import { blockAnchorSection, captureSelection, selectionRect } from '../lib/selection.js';
+import { PresenceOverlay, useRowPresence } from './inline-comments/useRowPresence.js';
 
 export interface ProposalTarget {
   block_id: string;
@@ -26,6 +27,19 @@ interface Props {
   blockRanges: Map<string, BlockSourceRange>;
   onAdd: (anchor: CommentAnchor) => void;
   onPropose?: (target: ProposalTarget) => void;
+}
+
+interface SelectionState {
+  rect: DOMRect;
+  span: ResolvedSpan | null;
+  docked: boolean;
+}
+
+/** Where a selection began, and the mouse press it was made with. */
+interface SelectionStart {
+  press: number;
+  node: Node | null;
+  offset: number;
 }
 
 interface ResolvedSpan {
@@ -52,11 +66,20 @@ interface ResolvedSpan {
  * entire range.
  */
 export function SelectionToolbar({ rootRef, docFormat, blockRanges, onAdd, onPropose }: Props) {
-  const [state, setState] = useState<{
-    rect: DOMRect;
-    span: ResolvedSpan | null;
-    docked: boolean;
-  } | null>(null);
+  const [{ state, count }, setSelection] = useState<{
+    state: SelectionState | null;
+    /** Goes up with every new selection, but not while one is being dragged out. */
+    count: number;
+    start: SelectionStart | null;
+  }>({ state: null, count: 0, start: null });
+  const toolbars = useRowPresence(
+    useMemo(() => (state ? [{ id: String(count) }] : []), [state, count]),
+    { resetToken: null },
+  );
+
+  const clearSelection = useCallback(() => {
+    setSelection((prev) => (prev.state ? { ...prev, state: null } : prev));
+  }, []);
 
   // Whether the selection is being made by finger/pen rather than mouse.
   // Touch selections get the docked toolbar (see below). Seeded from the
@@ -66,8 +89,11 @@ export function SelectionToolbar({ rootRef, docFormat, blockRanges, onAdd, onPro
     typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches,
   );
 
+  const mousePresses = useRef(0);
+
   useEffect(() => {
     const remember = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse') mousePresses.current++;
       coarseInput.current = e.pointerType === 'touch' || e.pointerType === 'pen';
     };
     document.addEventListener('pointerdown', remember, true);
@@ -80,21 +106,37 @@ export function SelectionToolbar({ rootRef, docFormat, blockRanges, onAdd, onPro
       if (!root) return;
       const sel = window.getSelection();
       if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
-        setState(null);
+        clearSelection();
         return;
       }
       const range = sel.getRangeAt(0);
       if (!root.contains(range.commonAncestorContainer)) {
-        setState(null);
+        clearSelection();
         return;
       }
       const rect = selectionRect();
       if (!rect) {
-        setState(null);
+        clearSelection();
         return;
       }
       const span = resolveSpan(root, range, docFormat, blockRanges);
-      setState({ rect, span, docked: coarseInput.current });
+      const next = { rect, span, docked: coarseInput.current };
+      const start = {
+        press: mousePresses.current,
+        node: sel.anchorNode,
+        offset: sel.anchorOffset,
+      };
+      setSelection((prev) => {
+        // A quick drag elsewhere never reports the old selection collapsing.
+        // Both have to differ: a press can leave the selection as it was, and
+        // touch handles move its start without making it a new one.
+        const isNew =
+          !prev.state ||
+          !prev.start ||
+          (prev.start.press !== start.press &&
+            (prev.start.node !== start.node || prev.start.offset !== start.offset));
+        return { state: next, count: isNew ? prev.count + 1 : prev.count, start };
+      });
     };
     // iOS WebKit (observed on 18.x) does not fire `selectionchange` for
     // long-press selections in non-editable content — only newer versions
@@ -119,9 +161,9 @@ export function SelectionToolbar({ rootRef, docFormat, blockRanges, onAdd, onPro
       document.removeEventListener('touchend', scheduleUpdate, true);
       document.removeEventListener('touchcancel', scheduleUpdate, true);
     };
-  }, [rootRef, docFormat, blockRanges]);
+  }, [rootRef, docFormat, blockRanges, clearSelection]);
 
-  if (!state) return null;
+  if (toolbars.length === 0) return null;
 
   function doComment(e: React.PointerEvent) {
     e.preventDefault();
@@ -129,7 +171,7 @@ export function SelectionToolbar({ rootRef, docFormat, blockRanges, onAdd, onPro
     if (!root) return;
     const anchor = captureSelection(root);
     if (anchor) onAdd(anchor);
-    setState(null);
+    clearSelection();
     window.getSelection()?.removeAllRanges();
   }
 
@@ -158,33 +200,51 @@ export function SelectionToolbar({ rootRef, docFormat, blockRanges, onAdd, onPro
       block_count: span.blockCount,
       section: first ? blockAnchorSection(root, first) : null,
     });
-    setState(null);
+    clearSelection();
     window.getSelection()?.removeAllRanges();
   }
 
-  const proposeLabel =
-    state.span && state.span.blockCount > 1
-      ? `Propose edit (${state.span.blockCount} blocks)`
-      : 'Propose edit';
+  function renderToolbar(state: SelectionState) {
+    const proposeLabel =
+      state.span && state.span.blockCount > 1
+        ? `Propose edit (${state.span.blockCount} blocks)`
+        : 'Propose edit';
 
-  // Touch/pen: the native selection callout hugs the selection (above it
-  // on iPadOS ≤18, below on 26) and paints over anything anchored there,
-  // so dock the toolbar at the bottom of the doc pane instead. Mouse
-  // selections keep the floating placement next to the selection.
-  const clampX = (x: number) => Math.max(60, Math.min(window.innerWidth - 60, x));
-  const rootRect = state.docked ? rootRef.current?.getBoundingClientRect() : undefined;
-  const style: React.CSSProperties = state.docked
-    ? { left: clampX(rootRect ? rootRect.left + rootRect.width / 2 : window.innerWidth / 2) }
-    : {
-        top: state.rect.top + window.scrollY - 40,
-        left: clampX(state.rect.left + window.scrollX + state.rect.width / 2),
-      };
+    // Touch/pen: the native selection callout hugs the selection (above it
+    // on iPadOS ≤18, below on 26) and paints over anything anchored there,
+    // so dock the toolbar at the bottom of the doc pane instead. Mouse
+    // selections keep the floating placement next to the selection.
+    const clampX = (x: number) => Math.max(60, Math.min(window.innerWidth - 60, x));
+    const rootRect = state.docked ? rootRef.current?.getBoundingClientRect() : undefined;
+    const style: React.CSSProperties = state.docked
+      ? { left: clampX(rootRect ? rootRect.left + rootRect.width / 2 : window.innerWidth / 2) }
+      : {
+          top: state.rect.top + window.scrollY - 40,
+          left: clampX(state.rect.left + window.scrollX + state.rect.width / 2),
+        };
 
-  // Pointerdown, not click: it fires while the selection still exists.
-  // A tap on iOS dismisses the selection on touchend, and the synthetic
-  // mouse events arrive after that — with only mouse/click handlers the
-  // toolbar is unmounted before they're delivered.
-  const stopMouse = (e: React.MouseEvent) => e.preventDefault();
+    // Pointerdown, not click: it fires while the selection still exists.
+    // A tap on iOS dismisses the selection on touchend, and the synthetic
+    // mouse events arrive after that — with only mouse/click handlers the
+    // toolbar is unmounted before they're delivered.
+    const stopMouse = (e: React.MouseEvent) => e.preventDefault();
+    return (
+      <div
+        className={state.docked ? 'selection-toolbar is-docked' : 'selection-toolbar'}
+        style={style}
+      >
+        <button type="button" onPointerDown={doComment} onMouseDown={stopMouse}>
+          + Comment
+        </button>
+        {onPropose && state.span && (
+          <button type="button" onPointerDown={doPropose} onMouseDown={stopMouse}>
+            {proposeLabel}
+          </button>
+        )}
+      </div>
+    );
+  }
+
   // Portal to the theme root: the toolbar renders inside `.doc-scroll`,
   // whose `container-type` makes it the containing block for fixed
   // descendants on spec-following engines (observed on iOS 18 WebKit) —
@@ -193,19 +253,11 @@ export function SelectionToolbar({ rootRef, docFormat, blockRanges, onAdd, onPro
   // viewport-sized, uncontained, and still carries the color tokens.
   const portalTarget = rootRef.current?.closest('.radix-themes') ?? document.body;
   return createPortal(
-    <div
-      className={state.docked ? 'selection-toolbar is-docked' : 'selection-toolbar'}
-      style={style}
-    >
-      <button type="button" onPointerDown={doComment} onMouseDown={stopMouse}>
-        + Comment
-      </button>
-      {onPropose && state.span && (
-        <button type="button" onPointerDown={doPropose} onMouseDown={stopMouse}>
-          {proposeLabel}
-        </button>
-      )}
-    </div>,
+    toolbars.map(({ key, phase }) => (
+      <PresenceOverlay key={key} phase={phase}>
+        {state && key === String(count) ? renderToolbar(state) : null}
+      </PresenceOverlay>
+    )),
     portalTarget,
   );
 }

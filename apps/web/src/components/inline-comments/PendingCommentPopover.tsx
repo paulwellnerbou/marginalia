@@ -1,15 +1,18 @@
 import { Cross2Icon } from '@radix-ui/react-icons';
-import { type RefObject, useCallback, useRef, useState } from 'react';
+import { type RefObject, useCallback, useMemo, useRef, useState } from 'react';
 import { formatAnchorQuote } from '../../lib/anchor-quote.js';
 import { resolveAnchorElement } from '../../lib/anchor-target.js';
 import type { CommentAnchor } from '../../lib/api.js';
 import { FloatingCardGrip } from './FloatingCardGrip.js';
-import { InlineComposer } from './InlineComposer.js';
+import { type ComposerDraft, InlineComposer } from './InlineComposer.js';
+import { useDraftWindow } from './useDraftWindow.js';
 import { useFloatingCardDrag } from './useFloatingCardDrag.js';
 import { useFloatingCardPlacement } from './useFloatingCardPlacement.js';
+import { useRowPresence } from './useRowPresence.js';
 
 interface Props {
-  anchor: CommentAnchor;
+  /** Null while no draft belongs here; the last one may still be fading out. */
+  anchor: CommentAnchor | null;
   /** Re-position trigger: the rendered document was swapped. */
   docHtml: string;
   docElementRef: RefObject<HTMLElement | null>;
@@ -36,8 +39,25 @@ interface Props {
  * placement rather than borrowing the floating layer's single popover
  * slot — column mode has no such slot.
  */
-export function PendingCommentPopover({
+export function PendingCommentPopover({ anchor, ...shared }: Props) {
+  const { id, draftRef } = useDraftWindow(anchor);
+  const drafts = useMemo(() => (anchor ? [{ id, anchor }] : []), [id, anchor]);
+  const rows = useRowPresence(drafts, { resetToken: null });
+  return rows.map((row) => (
+    <DraftWindow
+      key={row.key}
+      {...shared}
+      anchor={row.item.anchor}
+      draftRef={draftRef}
+      leaving={row.phase === 'exit'}
+    />
+  ));
+}
+
+function DraftWindow({
   anchor,
+  draftRef,
+  leaving,
   docHtml,
   docElementRef,
   scrollContainerRef,
@@ -45,7 +65,11 @@ export function PendingCommentPopover({
   mentionCandidates,
   onCancel,
   onCreate,
-}: Props) {
+}: Omit<Props, 'anchor'> & {
+  anchor: CommentAnchor;
+  draftRef: RefObject<ComposerDraft>;
+  leaving: boolean;
+}) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const [cardEl, setCardEl] = useState<HTMLDivElement | null>(null);
 
@@ -69,7 +93,9 @@ export function PendingCommentPopover({
   }, [docElementRef, anchor]);
 
   const pos = useFloatingCardPlacement({
-    cardEl,
+    // Stops following the text once leaving: the draft's highlight is gone
+    // by then, and the window would jump to a fallback anchor.
+    cardEl: leaving ? null : cardEl,
     hostRef,
     scrollContainerRef,
     docElementRef,
@@ -77,6 +103,12 @@ export function PendingCommentPopover({
     resetKey: anchor,
     repositionKeys: [docHtml],
   });
+
+  // A hidden element refuses focus, so the composer asks for it only once the
+  // window is placed. Just the first time: in paged mode the window hides and
+  // comes back as pages turn, which must not raise the keyboard again.
+  const [shown, setShown] = useState(false);
+  if (pos && !shown) setShown(true);
 
   const drag = useFloatingCardDrag({
     cardEl,
@@ -93,15 +125,25 @@ export function PendingCommentPopover({
   }
 
   return (
-    <div ref={hostRef} className="ic-float-host">
+    <div
+      ref={hostRef}
+      className="ic-float-host"
+      data-presence={leaving ? 'exit' : undefined}
+      inert={leaving}
+    >
       <div
         ref={setCardEl}
         className={`ic-float-card${drag.dragging ? ' ic-float-card-dragging' : ''}`}
         role="dialog"
         aria-label="New comment"
+        data-placed={pos ? '' : undefined}
         style={
           pos
-            ? { top: `${pos.top + drag.offset.dy}px`, left: `${pos.left + drag.offset.dx}px` }
+            ? {
+                top: `${pos.top + drag.offset.dy}px`,
+                left: `${pos.left + drag.offset.dx}px`,
+                transformOrigin: pos.origin,
+              }
             : { top: 0, left: 0, visibility: 'hidden' }
         }
       >
@@ -124,7 +166,8 @@ export function PendingCommentPopover({
             rows={3}
             submitLabel="Post"
             showCancel
-            autoFocus
+            autoFocus={shown}
+            draftRef={draftRef}
             onCancel={onCancel}
             onSubmit={submitNew}
           />

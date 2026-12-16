@@ -6,11 +6,12 @@ import {
   Cross2Icon,
   TrashIcon,
 } from '@radix-ui/react-icons';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { anchorElements } from '../lib/anchor-target.js';
 import type { CommentAnchor } from '../lib/api.js';
 import { blockTextOf } from '../lib/block-text.js';
 import { blockAnchorSection, captureBlockAnchor, isBookmarkableBlock } from '../lib/selection.js';
+import { PresenceOverlay, useRowPresence } from './inline-comments/useRowPresence.js';
 import type { ProposalTarget } from './SelectionToolbar.js';
 
 interface Props {
@@ -28,7 +29,14 @@ interface Props {
   onToggleBookmark?: (el: HTMLElement) => void;
 }
 
-const BLOCK_ACTIONS_FADE_OUT_MS = 260;
+interface HoveredBlock {
+  /** New for every block the pointer enters, so each gets a bar of its own. */
+  id: string;
+  blockId: string;
+  el: HTMLElement;
+  rect: DOMRect;
+  isHeading: boolean;
+}
 
 /**
  * Hover-trigger on every block that can carry a proposal — top-level
@@ -53,33 +61,22 @@ const BLOCK_ACTIONS_FADE_OUT_MS = 260;
  * a nested pane, not the viewport — `getBoundingClientRect()` already
  * yields viewport coordinates.
  */
-export function BlockActions({
-  rootRef,
-  onComment,
-  onPropose,
-  onEditChapter,
-  onEditDocMeta,
-  bookmarkOf,
-  onToggleBookmark,
-}: Props) {
-  const [hoveredTarget, setHoveredTarget] = useState<{
-    blockId: string;
-    el: HTMLElement;
-    rect: DOMRect;
-    isHeading: boolean;
-  } | null>(null);
-  const [renderedTarget, setRenderedTarget] = useState<{
-    blockId: string;
-    el: HTMLElement;
-    rect: DOMRect;
-    isHeading: boolean;
-  } | null>(null);
-  const [isVisible, setIsVisible] = useState(false);
+export function BlockActions(props: Props) {
+  const { rootRef } = props;
+  const [hoveredTarget, setHoveredTarget] = useState<HoveredBlock | null>(null);
+  const targetCount = useRef(0);
+  const bars = useRowPresence(
+    useMemo(() => (hoveredTarget ? [hoveredTarget] : []), [hoveredTarget]),
+    { resetToken: null },
+  );
+  /** The newest bar; the ones before it are fading out. */
   const actionsRef = useRef<HTMLDivElement | null>(null);
-  const hideTimeoutRef = useRef<number | null>(null);
-  const [buttonSize, setButtonSize] = useState({ width: 0, height: 0 });
-  // By element: moving to another block must not carry the prompt along.
-  const [confirmingRemove, setConfirmingRemove] = useState<HTMLElement | null>(null);
+  const barRef = useCallback((el: HTMLDivElement) => {
+    actionsRef.current = el;
+    return () => {
+      if (actionsRef.current === el) actionsRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -104,7 +101,7 @@ export function BlockActions({
       const block = closestBlock(t);
       if (!block) {
         const btnRect = actionsRef.current?.getBoundingClientRect() ?? null;
-        const activeRect = hoveredTarget?.rect ?? renderedTarget?.rect ?? null;
+        const activeRect = hoveredTarget?.rect ?? null;
         if (
           btnRect &&
           activeRect &&
@@ -117,10 +114,12 @@ export function BlockActions({
       }
       const blockId = block.dataset.subblock ?? block.dataset.block;
       if (!blockId) return;
+      const id = String(++targetCount.current);
       setHoveredTarget((prev) => {
         // By element, not id: a block the document repeats shares its id.
         if (prev && prev.el === block) return prev;
         return {
+          id,
           blockId,
           el: block,
           rect: block.getBoundingClientRect(),
@@ -140,66 +139,60 @@ export function BlockActions({
       window.removeEventListener('mousemove', update);
       window.removeEventListener('scroll', onScroll, true);
     };
-  }, [hoveredTarget, renderedTarget, rootRef]);
+  }, [hoveredTarget, rootRef]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: renderedTarget is the re-attach trigger so the observer re-binds whenever the floating button is re-shown for a different block.
+  const dismiss = useCallback(() => setHoveredTarget(null), []);
+
+  return bars.map((row) => (
+    <PresenceOverlay key={row.key} phase={row.phase}>
+      <BlockActionsBar {...props} target={row.item} barRef={barRef} onDismiss={dismiss} />
+    </PresenceOverlay>
+  ));
+}
+
+function BlockActionsBar({
+  rootRef,
+  onComment,
+  onPropose,
+  onEditChapter,
+  onEditDocMeta,
+  bookmarkOf,
+  onToggleBookmark,
+  target,
+  barRef,
+  onDismiss,
+}: Props & {
+  target: HoveredBlock;
+  barRef: (el: HTMLDivElement) => () => void;
+  onDismiss: () => void;
+}) {
+  const [barEl, setBarEl] = useState<HTMLDivElement | null>(null);
+  const [buttonSize, setButtonSize] = useState({ width: 0, height: 0 });
+  // By element: the block under the bar can be re-rendered into a new one.
+  const [confirmingRemove, setConfirmingRemove] = useState<HTMLElement | null>(null);
+
   useLayoutEffect(() => {
-    const btn = actionsRef.current;
-    if (!btn) return;
-
+    if (!barEl) return;
+    const release = barRef(barEl);
+    // Layout size, not the rect: the bar is still scaling in.
     const measure = () => {
-      const rect = btn.getBoundingClientRect();
-      setButtonSize((prev) => {
-        const nextWidth = Math.ceil(rect.width);
-        const nextHeight = Math.ceil(rect.height);
-        if (prev.width === nextWidth && prev.height === nextHeight) return prev;
-        return { width: nextWidth, height: nextHeight };
-      });
+      const width = barEl.offsetWidth;
+      const height = barEl.offsetHeight;
+      setButtonSize((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height },
+      );
     };
-
     measure();
     const observer = new ResizeObserver(measure);
-    observer.observe(btn);
-    return () => observer.disconnect();
-  }, [renderedTarget]);
-
-  useEffect(() => {
-    if (hideTimeoutRef.current !== null) {
-      window.clearTimeout(hideTimeoutRef.current);
-      hideTimeoutRef.current = null;
-    }
-
-    setConfirmingRemove(null);
-    if (!hoveredTarget) {
-      setIsVisible(false);
-      return;
-    }
-
-    setRenderedTarget(hoveredTarget);
-    const frame = window.requestAnimationFrame(() => setIsVisible(true));
-    return () => window.cancelAnimationFrame(frame);
-  }, [hoveredTarget]);
-
-  useEffect(() => {
-    if (isVisible || !renderedTarget) return;
-
-    hideTimeoutRef.current = window.setTimeout(() => {
-      hideTimeoutRef.current = null;
-      setRenderedTarget(null);
-    }, BLOCK_ACTIONS_FADE_OUT_MS);
-
+    observer.observe(barEl);
     return () => {
-      if (hideTimeoutRef.current !== null) {
-        window.clearTimeout(hideTimeoutRef.current);
-        hideTimeoutRef.current = null;
-      }
+      observer.disconnect();
+      release();
     };
-  }, [isVisible, renderedTarget]);
-
-  if (!renderedTarget) return null;
+  }, [barEl, barRef]);
 
   function targetElement(): HTMLElement | null {
-    return renderedTarget?.el.isConnected ? renderedTarget.el : null;
+    return target.el.isConnected ? target.el : null;
   }
 
   function comment() {
@@ -208,21 +201,21 @@ export function BlockActions({
     if (!el || !root) return;
     const anchor = captureBlockAnchor(root, el);
     if (anchor) onComment?.(anchor);
-    setHoveredTarget(null);
+    onDismiss();
   }
 
   function propose() {
     const el = targetElement();
     const root = rootRef.current;
-    if (!el || !root || !renderedTarget) return;
+    if (!el || !root) return;
     const blockText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
     onPropose({
-      block_id: renderedTarget.blockId,
+      block_id: target.blockId,
       block_text: blockText,
       block_count: 1,
       section: blockAnchorSection(root, el),
     });
-    setHoveredTarget(null);
+    onDismiss();
   }
 
   function toggleBookmark() {
@@ -249,16 +242,16 @@ export function BlockActions({
   function editDocMeta() {
     if (!docMetaKind) return;
     onEditDocMeta?.(docMetaKind);
-    setHoveredTarget(null);
+    onDismiss();
   }
 
   function editChapter() {
     const el = targetElement();
     const root = rootRef.current;
-    if (!el || !root || !renderedTarget?.isHeading) return;
-    const copy = anchorElements(root, renderedTarget.blockId).indexOf(el);
-    onEditChapter?.(renderedTarget.blockId, Math.max(0, copy));
-    setHoveredTarget(null);
+    if (!el || !root || !target.isHeading) return;
+    const copy = anchorElements(root, target.blockId).indexOf(el);
+    onEditChapter?.(target.blockId, Math.max(0, copy));
+    onDismiss();
   }
 
   // position: fixed — viewport-relative.
@@ -276,26 +269,22 @@ export function BlockActions({
     ? 'Confirm remove this bookmark for everyone'
     : 'Confirm remove bookmark';
   // An AsciiDoc region is itself the block, a Markdown one wraps its blocks.
-  const regionKind = renderedTarget.el.closest(`[${DOC_META_ATTR}]`)?.getAttribute(DOC_META_ATTR);
+  const regionKind = target.el.closest(`[${DOC_META_ATTR}]`)?.getAttribute(DOC_META_ATTR);
   const docMetaKind = onEditDocMeta && isDocMetaKind(regionKind) ? regionKind : null;
   const buttonWidth =
     buttonSize.width ||
-    (renderedTarget.isHeading ? 230 : 124) +
+    (target.isHeading ? 230 : 124) +
       (commentable ? 100 : 0) +
       (onToggleBookmark ? 106 : 0) +
       (docMetaKind ? 120 : 0);
   const buttonHeight = buttonSize.height || 28;
   const style: React.CSSProperties = {
-    top: Math.max(4, renderedTarget.rect.top - buttonHeight + 6),
-    left: Math.max(4, renderedTarget.rect.right - buttonWidth - 8),
+    top: Math.max(4, target.rect.top - buttonHeight + 6),
+    left: Math.max(4, target.rect.right - buttonWidth - 8),
   };
 
   return (
-    <div
-      ref={actionsRef}
-      className={isVisible ? 'block-actions is-visible' : 'block-actions'}
-      style={style}
-    >
+    <div ref={setBarEl} className="block-actions" style={style}>
       {commentable && (
         <button
           type="button"
@@ -374,7 +363,7 @@ export function BlockActions({
           {docMetaKind === 'summary' ? 'Edit summary' : 'Edit about'}
         </button>
       )}
-      {renderedTarget.isHeading && onEditChapter && (
+      {target.isHeading && onEditChapter && (
         <button
           type="button"
           className="block-actions-btn"

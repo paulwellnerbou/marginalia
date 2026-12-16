@@ -1,6 +1,7 @@
 import {
   forwardRef,
   type ReactNode,
+  type RefObject,
   useEffect,
   useImperativeHandle,
   useMemo,
@@ -46,6 +47,11 @@ export interface InlineComposerLeftActionsContext {
   ) => Promise<void>;
 }
 
+export interface ComposerDraft {
+  body: string;
+  name: string;
+}
+
 interface Props {
   placeholder: string;
   needsName: boolean;
@@ -62,6 +68,8 @@ interface Props {
    * the user explicitly opened.
    */
   autoFocus?: boolean;
+  /** Starts from this draft and keeps it up to date, for a composer that is replaced by another. */
+  draftRef?: RefObject<ComposerDraft> | undefined;
   onCancel?: () => void;
   /**
    * Resolve `false` when the post failed (after telling the user why);
@@ -82,19 +90,20 @@ export const InlineComposer = forwardRef<InlineComposerHandle, Props>(function I
     submitLabel = 'Post',
     showCancel = false,
     autoFocus = false,
+    draftRef,
     onCancel,
     onSubmit,
     leftActions,
   },
   ref,
 ) {
-  const [value, setValue] = useState('');
-  const [name, setName] = useState('');
+  const [value, setValue] = useState(() => draftRef?.current.body ?? '');
+  const [name, setName] = useState(() => draftRef?.current.name ?? '');
   // Track which path is in flight so we don't flip the Reply/Post label
   // to `…` while a sibling left-action (Accept/Reject/Resolve/Reopen) is
   // running. Both paths still gate the same disabled checks.
   const [submitting, setSubmitting] = useState<'reply' | 'action' | false>(false);
-  const [caret, setCaret] = useState(0);
+  const [caret, setCaret] = useState(value.length);
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [activeShortcodeIndex, setActiveShortcodeIndex] = useState(0);
@@ -138,10 +147,16 @@ export const InlineComposer = forwardRef<InlineComposerHandle, Props>(function I
   }, [activeShortcodeIndex, filteredShortcodeOptions.length]);
 
   useEffect(() => {
+    if (draftRef) draftRef.current = { body: value, name };
+  }, [draftRef, value, name]);
+
+  useEffect(() => {
     if (!autoFocus) return;
     const frame = window.requestAnimationFrame(() => {
       const el = needsName ? nameRef.current : textRef.current;
       el?.focus({ preventScroll: true });
+      // A draft carried over goes on at its end.
+      el?.setSelectionRange(el.value.length, el.value.length);
     });
     return () => window.cancelAnimationFrame(frame);
   }, [autoFocus, needsName]);

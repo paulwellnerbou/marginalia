@@ -32,6 +32,7 @@ import type { PresencePhase } from './rowPresence.js';
 import { computeAnchoredThreadNesting, nestedThreadsOf } from './threadNesting.js';
 import { type ThreadRefApi, threadRefIndex } from './threadRefs.js';
 import { useCardGlide } from './useCardGlide.js';
+import { useDraftWindow } from './useDraftWindow.js';
 import { FreezeWhileLeaving, useRowPresence } from './useRowPresence.js';
 
 interface Props {
@@ -121,7 +122,6 @@ interface RenderItem {
   section?: AnchorSection | null;
 }
 
-const PENDING_ID_PREFIX = '__pending__';
 const STACK_GAP_PX = 8;
 
 /**
@@ -293,16 +293,7 @@ export function InlineCommentsLayer({
     return map;
   }, [sorted]);
 
-  /**
-   * Each draft gets an id of its own. One shared by all would hand a new
-   * draft the composer still fading out from the last, which has already
-   * spent its autofocus. Moving an open draft to another anchor keeps its id.
-   */
-  const drafting = canComment && pendingAnchor !== null;
-  const [draft, setDraft] = useState({ open: drafting, count: 0 });
-  const draftCount = drafting && !draft.open ? draft.count + 1 : draft.count;
-  if (drafting !== draft.open) setDraft({ open: drafting, count: draftCount });
-  const pendingId = `${PENDING_ID_PREFIX}${draftCount}`;
+  const { id: pendingId, draftRef } = useDraftWindow(canComment ? pendingAnchor : null);
 
   /**
    * Render order — same document ordering as `sorted`, plus the
@@ -978,6 +969,7 @@ export function InlineCommentsLayer({
             submitLabel="Post"
             showCancel
             autoFocus
+            draftRef={draftRef}
             onCancel={onCancelPending}
             onSubmit={submitNew}
           />

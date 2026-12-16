@@ -4340,13 +4340,46 @@ button.primary:disabled {
   color: #2d5a25;
 }
 
+/* Something floating over the page that stays mounted while it fades out
+   (PresenceOverlay). The exits below must not outlast ROW_PRESENCE_MS in
+   useRowPresence.tsx, whose timer removes the element. */
+.presence-overlay {
+  display: contents;
+}
+.presence-overlay[data-presence="exit"] > * {
+  pointer-events: none;
+}
+/* Both button bars rise out of the text they belong to. Quicker than the
+   comment windows, as they come and go with the pointer. Transitions rather
+   than keyframes: the pointer often moves on before a bar is fully there,
+   and it then has to fade from where it got to. */
+@media (prefers-reduced-motion: no-preference) {
+  .presence-overlay > :is(.selection-toolbar, .block-actions) {
+    transition:
+      opacity 180ms ease-out,
+      transform 240ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  @starting-style {
+    .presence-overlay > :is(.selection-toolbar, .block-actions) {
+      opacity: 0;
+      transform: translateY(6px) scale(0.94);
+    }
+  }
+  .presence-overlay[data-presence="exit"] > :is(.selection-toolbar, .block-actions) {
+    opacity: 0;
+    transform: translateY(3px) scale(0.97);
+    transition-duration: 160ms;
+  }
+}
+
 /* ============================================================
  * Selection toolbar
  * ============================================================ */
 
 .selection-toolbar {
   position: fixed;
-  transform: translateX(-50%);
+  translate: -50%;
+  transform-origin: 50% 100%;
   display: inline-flex;
   gap: 0.2rem;
   padding: 0.2rem;
@@ -4407,14 +4440,8 @@ button.primary:disabled {
   z-index: 9;
   display: flex;
   gap: 0.3rem;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 260ms ease-out;
-}
-.block-actions.is-visible {
   opacity: 0.9;
-  pointer-events: auto;
-  transition: opacity 90ms ease-out;
+  transform-origin: 100% 100%;
 }
 .block-actions:hover {
   opacity: 1;
@@ -5127,11 +5154,11 @@ button.primary:disabled {
  * margin column can't show it.
  * ============================================================ */
 
-/* Positioning context for a host mounted inside the row — added only
-   for the passes that mount one, so a layout with no popover is
-   untouched. Paged mode never gets it: the row slides sideways with
-   the pages, so its hosts hang off the still `.doc-viewport` instead. */
-.doc-row-floating {
+/* Positioning context for a host mounted inside the row — only while there
+   is one, so a layout with no popover is untouched. In paged mode the row
+   slides sideways with the pages, so the hosts hang off the still
+   `.doc-viewport` instead. */
+.doc-row:has(> .ic-float-host) {
   position: relative;
 }
 .ic-float-host {
@@ -5241,6 +5268,32 @@ button.primary:disabled {
 .ic-float-card-dragging * {
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* A window grows out of the text it hangs off, and shrinks back into it.
+   `transform-origin` is set inline. Opening waits for `data-placed`: the
+   window is mounted hidden first, to be measured. Closing must not outlast
+   ROW_PRESENCE_MS in useRowPresence.tsx, whose timer removes the window. */
+@media (prefers-reduced-motion: no-preference) {
+  .ic-float-card {
+    opacity: 0;
+    transform: scale(0.9);
+    transition:
+      opacity 240ms ease-out,
+      transform 380ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  .ic-float-card[data-placed] {
+    opacity: 1;
+    transform: none;
+  }
+  [data-presence="exit"] > .ic-float-card[data-placed] {
+    opacity: 0;
+    transform: scale(0.94);
+    transition: all 240ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+}
+[data-presence="exit"] > .ic-float-card {
+  pointer-events: none;
 }
 
 /* Pill toolbar for floating mode — same vertical placement as

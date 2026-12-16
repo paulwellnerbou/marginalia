@@ -3199,17 +3199,6 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
   const composerInColumn = !floatingComments && inlineCommentsOpen && columnModeAvailable;
 
   /**
-   * Does a popover host mount inside the document row on this pass?
-   * Only then does the row need to be a positioning context. Column
-   * mode reaches this too now — the composer's popover is the one
-   * that mode also puts over the document. Paged mode is excluded on
-   * purpose: the row slides sideways with the pages, so both hosts
-   * hang off the still viewport instead.
-   */
-  const rowHostsPopover =
-    !paged && (floatingComments || (canComment && !!pendingAnchor && !composerInColumn));
-
-  /**
    * The inline column can be off-screen even when `inlineCommentsOpen`
    * is true: the container query on `.doc-scroll` hides `.ic-column`
    * on narrow viewports. Detect the rendered visibility of the column
@@ -3613,19 +3602,18 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
    * same two places: the composer is the one popover column mode also
    * puts over the document, so it has to follow paged mode's host too.
    */
-  const pendingCommentPopover =
-    canComment && pendingAnchor && !composerInColumn ? (
-      <PendingCommentPopover
-        anchor={pendingAnchor}
-        docHtml={liveRendered.html}
-        docElementRef={docRef}
-        scrollContainerRef={docScrollRef}
-        displayName={effectiveDisplayName}
-        mentionCandidates={mentionCandidates}
-        onCancel={() => setPendingDraft(null)}
-        onCreate={onCreate}
-      />
-    ) : null;
+  const pendingCommentPopover = (
+    <PendingCommentPopover
+      anchor={canComment && !composerInColumn ? pendingAnchor : null}
+      docHtml={liveRendered.html}
+      docElementRef={docRef}
+      scrollContainerRef={docScrollRef}
+      displayName={effectiveDisplayName}
+      mentionCandidates={mentionCandidates}
+      onCancel={() => setPendingDraft(null)}
+      onCreate={onCreate}
+    />
+  );
 
   return (
     <BookmarkControlsProvider value={bookmarkControls}>
@@ -3907,7 +3895,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
                     style={docColorOverride}
                   >
                     <div
-                      className={`doc-row${!floatingComments && inlineCommentsOpen ? ' doc-row-with-inline' : ''}${rowHostsPopover ? ' doc-row-floating' : ''}`}
+                      className={`doc-row${!floatingComments && inlineCommentsOpen ? ' doc-row-with-inline' : ''}`}
                     >
                       <div
                         className={wideBlocks ? 'doc-body doc-body-wide' : 'doc-body'}
