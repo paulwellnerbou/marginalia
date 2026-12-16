@@ -2434,7 +2434,7 @@ export function getEditProposalConflict(uid: string, pid: string): Promise<Propo
  * Settle a proposal against current main. Omit `resolved_text` to take
  * the merge the server can make unaided — it answers 409
  * `proposal-conflict` when there isn't one. Either way the branch is
- * rebuilt on current main, so a later accept is a plain fast-forward.
+ * rebuilt on current main, so a later accept needs no merge.
  */
 export function resolveEditProposalConflict(
   uid: string,

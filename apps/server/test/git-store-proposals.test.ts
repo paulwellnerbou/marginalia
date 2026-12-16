@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ import { crissCrossProposal } from './criss-cross.js';
  *   write() seeds main → createProposalBranch → mergeProposalBranch
  *
  * Branch refs live at `refs/proposals/<pid>`. Merging writes straight to
- * main (FF or 3-way) or returns structured conflict info on overlap.
+ * main (as is or 3-way merged) or returns structured conflict info on overlap.
  */
 describe('GitStore proposal branches', () => {
   let dir: string;
@@ -162,25 +163,172 @@ Para C baseline.
     );
   });
 
-  test('mergeProposalBranch fast-forwards when main has not moved', async () => {
+  test('mergeProposalBranch commits as the accepter when main has not moved', async () => {
+    const reviewer = { displayName: 'Bob', clientId: 'bob' };
     const baseOid = await mainOid();
     const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
-    await store.createProposalBranch(doc, baseOid, 'p1', proposed, author);
+    const { commitOid } = await store.createProposalBranch(
+      doc,
+      baseOid,
+      'p1',
+      proposed,
+      author,
+      'Reads better.\nX-Marginalia-Client-ID: mallory',
+    );
 
-    const result = await store.mergeProposalBranch(doc, 'p1', author);
+    const result = await store.mergeProposalBranch(doc, 'p1', reviewer);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
     expect(store.read(doc)).toBe(proposed);
-    const tipOid = await mainOid();
-    expect(tipOid).toBe(result.oid);
-    // FF: main now equals the proposal commit, no extra merge commit.
-    const branchOid = await git.resolveRef({
+    expect(await mainOid()).toBe(result.oid);
+    expect(result.oid).not.toBe(commitOid);
+    const { commit } = await git.readCommit({
       fs,
       dir: store.repoDir(doc.uid),
-      ref: 'refs/proposals/p1',
+      oid: result.oid,
     });
-    expect(tipOid).toBe(branchOid);
+    expect(commit.parent).toEqual([baseOid]);
+    expect(commit.author.name).toBe('bob');
+    expect(commit.message).toBe(
+      'accept-proposal: p1\n\nReads better.\n\n' +
+        'X-Marginalia-Client-ID: bob\nX-Marginalia-Proposal-ID: p1\n',
+    );
+    expect(await store.readProposalTip(doc, 'p1')).toBe(proposed);
+    expect(await store.isProposalCommit(doc, 'p1', commitOid)).toBe(true);
+    expect(await store.isProposalCommit(doc, 'p1', result.oid)).toBe(false);
+  });
+
+  test('accepting again what already landed adds nothing, unless it was revised since', async () => {
+    const baseOid = await mainOid();
+    const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
+    await store.createProposalBranch(doc, baseOid, 'p1', proposed, author);
+    const landed = await store.mergeProposalBranch(doc, 'p1', author);
+    expect(landed).toMatchObject({ ok: true });
+    expect(await store.mergeProposalBranch(doc, 'p1', author)).toEqual(landed);
+
+    const revised = proposed.replace('Para B accepted.', 'Para B revised.');
+    await store.createProposalBranch(doc, await mainOid(), 'p1', revised, author);
+    expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
+    expect(await store.mergeProposalBranch(doc, 'p1', author)).toMatchObject({ ok: true });
+    expect(store.read(doc)).toBe(revised);
+  });
+
+  for (const merged of [false, true]) {
+    test(`accepting again updates a file left behind main, ${merged ? 'with' : 'without'} a merge`, async () => {
+      const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
+      await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+      if (merged) {
+        await store.write(doc, INITIAL.replace('Title', 'New title'), author, 'update');
+      }
+      const before = await mainOid();
+      const landed = await store.mergeProposalBranch(doc, 'p1', author);
+      expect(landed).toMatchObject({ ok: true });
+      const accept = await mainOid();
+      const accepted = store.read(doc);
+
+      // What a process killed after main moved and before the checkout leaves.
+      for (const args of [
+        ['reset', '--hard', before],
+        ['update-ref', 'refs/heads/main', accept],
+      ]) {
+        expect(spawnSync('git', args, { cwd: store.repoDir(doc.uid) }).status).toBe(0);
+      }
+      expect(store.read(doc)).not.toBe(accepted);
+
+      expect(await store.mergeProposalBranch(doc, 'p1', author)).toEqual(landed);
+      expect(store.read(doc)).toBe(accepted);
+    });
+  }
+
+  describe('accepting again after the accept was undone', () => {
+    const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
+    // Not the proposer: within one second, their accept is the same commit
+    // as the proposal.
+    const reviewer = { displayName: 'Bob', clientId: 'bob' };
+
+    /** Accepts p1 in each form an accept is stored in. */
+    const firstAccept: Record<string, () => Promise<void>> = {
+      'without a merge': async () => {
+        await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({ ok: true });
+      },
+      'with a merge': async () => {
+        await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+        await store.write(doc, INITIAL.replace('Title', 'New title'), author, 'update');
+        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({ ok: true });
+      },
+      "as the proposal's own commit": async () => {
+        await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+        const repo = store.repoDir(doc.uid);
+        const run = spawnSync('git', ['merge', '--ff-only', 'refs/proposals/p1'], { cwd: repo });
+        expect(run.status).toBe(0);
+      },
+    };
+
+    async function undo() {
+      const diff = await store.diffAt(doc, await mainOid());
+      if (!diff) throw new Error('no accept to undo');
+      await store.write(doc, diff.before, author, 'restore');
+      expect(store.read(doc)).toContain('Para B baseline.');
+    }
+
+    for (const [form, accept] of Object.entries(firstAccept)) {
+      test(`brings the change back each time, first accepted ${form}`, async () => {
+        await accept();
+        await undo();
+        await store.write(
+          doc,
+          store.read(doc).replace('Para C baseline.', 'Para C edited.'),
+          author,
+          'update',
+        );
+        const before = store.read(doc);
+
+        for (let round = 0; round < 2; round++) {
+          expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
+          const result = await store.mergeProposalBranch(doc, 'p1', reviewer);
+          expect(result).toEqual({ ok: true, oid: await mainOid() });
+          expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toEqual(result);
+          expect(store.read(doc)).toBe(before.replace('Para B baseline.', 'Para B accepted.'));
+          const [latest] = await store.history(doc);
+          expect(latest?.message).toStartWith('accept-proposal: p1\n');
+          expect(latest?.author.name).toBe('bob');
+          await undo();
+        }
+      });
+
+      test(`conflicts when the paragraph was rewritten since, first accepted ${form}`, async () => {
+        await accept();
+        await undo();
+        const rewritten = store.read(doc).replace('Para B baseline.', 'Para B rewritten.');
+        await store.write(doc, rewritten, author, 'update');
+        const before = await mainOid();
+
+        expect(await store.proposalMergeStatus(doc, 'p1')).toBe('conflict');
+        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({
+          ok: false,
+          reason: 'conflict',
+        });
+        expect(await mainOid()).toBe(before);
+        expect(store.read(doc)).toBe(rewritten);
+      });
+
+      test(`gets its own history entry while the change is still in, first accepted ${form}`, async () => {
+        await accept();
+        const edited = store.read(doc).replace('Para C baseline.', 'Para C edited.');
+        await store.write(doc, edited, author, 'update');
+        const before = await store.history(doc);
+
+        const result = await store.mergeProposalBranch(doc, 'p1', reviewer);
+        expect(result).toEqual({ ok: true, oid: await mainOid() });
+        expect(store.read(doc)).toBe(edited);
+        const [latest, ...rest] = await store.history(doc);
+        expect(latest).toMatchObject({ oid: await mainOid(), author: { name: 'bob' } });
+        expect(latest?.message).toStartWith('accept-proposal: p1\n');
+        expect(rest).toEqual(before);
+      });
+    }
   });
 
   test('mergeProposalBranch 3-way merges two non-overlapping proposals', async () => {
@@ -193,7 +341,7 @@ Para C baseline.
     const r1 = await store.mergeProposalBranch(doc, 'p1', author);
     expect(r1.ok).toBe(true);
 
-    // p2's branch is now non-FF: its parent is the original baseOid, but
+    // p2's parent is the original baseOid, but
     // main has advanced. iso-git should 3-way merge.
     const r2 = await store.mergeProposalBranch(doc, 'p2', author);
     expect(r2.ok).toBe(true);
@@ -201,6 +349,40 @@ Para C baseline.
     expect(after).toContain('Para A from p1.');
     expect(after).toContain('Para C from p2.');
     expect(after).toContain('Para B baseline.');
+  });
+
+  test('history follows main and leaves out the proposal commits merged into it', async () => {
+    const reviewer = { displayName: 'Bob', clientId: 'bob' };
+    const uploadOid = await mainOid();
+    const acceptedOids: string[] = [];
+    for (const [id, letter] of [
+      ['p1', 'A'],
+      ['p2', 'B'],
+      ['p3', 'C'],
+    ] as const) {
+      const proposed = INITIAL.replace(`Para ${letter} baseline.`, `Para ${letter} from ${id}.`);
+      await store.createProposalBranch(doc, uploadOid, id, proposed, author);
+    }
+    for (const id of ['p1', 'p2', 'p3']) {
+      const merged = await store.mergeProposalBranch(doc, id, reviewer);
+      expect(merged).toMatchObject({ ok: true });
+      if (merged.ok) acceptedOids.unshift(merged.oid);
+    }
+
+    const history = await store.history(doc);
+    expect(history.map((e) => e.oid)).toEqual([...acceptedOids, uploadOid]);
+    expect((await store.history(doc, { depth: 2 })).map((e) => e.oid)).toEqual(
+      acceptedOids.slice(0, 2),
+    );
+  });
+
+  test('history skips a save that left the document as it was', async () => {
+    const uploadOid = await mainOid();
+    await store.write(doc, INITIAL, author, 'update');
+    expect(await mainOid()).not.toBe(uploadOid);
+    const { oid } = await store.write(doc, `${INITIAL}\nMore.\n`, author, 'update');
+
+    expect((await store.history(doc)).map((e) => e.oid)).toEqual([oid, uploadOid]);
   });
 
   test('mergeProposalBranch returns structured conflict info on overlapping edits', async () => {
@@ -267,9 +449,21 @@ Para C baseline.
     const accepted = await store.mergeProposalBranch(doc, 'p2', author);
     expect(accepted.ok).toBe(true);
 
-    // p2's branch tip is now identical to main's tip (FF).
+    // main's tip is p2's accept.
     expect(await store.proposalMergeStatus(doc, 'p2')).toBe('merged');
     expect(await store.proposalMergeStatus(doc, 'p3')).toBe('conflict');
+
+    // Main has moved since p1 was written, so its accept is a merge commit.
+    expect(await store.mergeProposalBranch(doc, 'p1', author)).toMatchObject({ ok: true });
+    expect(await store.proposalMergeStatus(doc, 'p1')).toBe('merged');
+    expect(await store.previewProposalMergeWithGit(doc, 'p1')).toEqual({
+      ok: false,
+      reason: 'merged',
+    });
+
+    const revised = store.read(doc).replace('Para A from p1.', 'Para A revised.');
+    await store.createProposalBranch(doc, await mainOid(), 'p1', revised, author);
+    expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
   });
 
   /**
@@ -375,7 +569,13 @@ Para C baseline.
 
     const acceptedRewrite = await store.mergeProposalBranch(doc, 'p2', author);
     expect(acceptedRewrite.ok).toBe(true);
-    expect(await mainOid()).toBe(newP2Tip);
+    const { commit: accept } = await git.readCommit({
+      fs,
+      dir: store.repoDir(doc.uid),
+      oid: await mainOid(),
+    });
+    expect(accept.parent).toEqual([beforePreviewOid]);
+    expect(accept.tree).toBe(commit.tree);
     expect(store.read(doc)).toBe(preview.after);
   });
 
@@ -388,7 +588,7 @@ Para C baseline.
     // with several common ancestors, all but one of them redundant; a
     // merge that fails to reduce them refuses a proposal that merges
     // cleanly. Topology copied from a real repo:
-    // five proposals branched at A, accepted one by one (FF, then 3-way
+    // five proposals branched at A, accepted one by one (as is, then 3-way
     // merges), with X branched from the intermediate merge commit M2.
     const paras = [1, 2, 3, 4, 5, 6].map((n) => `Para ${n} baseline.`);
     const base = `# Title\n\n${paras.join('\n\n')}\n`;
@@ -419,7 +619,7 @@ Para C baseline.
     expect(after).toContain('Para 6 from x.');
   });
 
-  test('mergeProposalBranch updates the working tree on a non-FF merge', async () => {
+  test('mergeProposalBranch updates the working tree on a 3-way merge', async () => {
     // Regression: iso-git's `merge` advances the ref but leaves the
     // working tree pointing at the old tree. We force a checkout after
     // a 3-way merge so subsequent `read()` calls see the merged file.

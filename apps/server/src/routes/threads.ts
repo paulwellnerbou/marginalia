@@ -1277,7 +1277,7 @@ async function getThreadConflict(c: Context, deps: AppDeps) {
  * `POST /:uid/threads/:tid/resolve`
  *
  * Settle a proposal against current main and rebuild its branch there,
- * so a later accept is an ordinary fast-forward. With `resolved_text`
+ * so a later accept needs no merge. With `resolved_text`
  * the caller has decided; without it the server takes the merge git can
  * make on its own and refuses if there isn't one.
  *

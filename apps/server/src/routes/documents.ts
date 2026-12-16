@@ -1378,9 +1378,9 @@ async function exportDocument(c: Context, deps: AppDeps) {
   // ships as a tombstone, because the packed history below contains its
   // accept commit and `loadAcceptedProposalHistory` needs the row to
   // attribute that entry. That's a real (if narrow) re-exposure, not a
-  // no-op: the fast-forward accept path embeds the rationale in the
-  // commit message itself (`GitStore.createProposalBranch`), but the
-  // 3-way-merge fallback (`GitStore.mergeProposalBranch`) does not — for
+  // no-op: an accept that needed no merge carries the rationale in the
+  // commit message itself (`GitStore.createProposalBranch`), but a
+  // 3-way-merged one (`GitStore.mergeProposalBranch`) does not — for
   // those, this tombstone is the only place the rationale still lives
   // once the thread is deleted. Intentional, since attributing history
   // is the point of carrying it, but worth knowing before exporting.
@@ -3704,19 +3704,26 @@ async function toHistoryWire(
       ? await loadAcceptedProposalHistory(db, store, doc, entry.oid, userNames, meta.proposalId)
       : null;
 
-  // A fast-forward accept lands the proposer's own branch commit on main,
-  // so the commit's client id and whole-second timestamp are the
-  // proposer's, from when they proposed. The row records the accept, but
-  // only for the commit it names: an accept since reverted keeps the
-  // commit's.
+  // An accept writes its own commit, but documents from older releases also
+  // hold fast-forwarded ones: there the proposer's branch commit is the
+  // accept, with their client id and the time they proposed. The row
+  // records who accepted and when, but only for the commit it names.
   const decided = accepted?.row.accepted_oid === entry.oid ? accepted.row : null;
   if (decided?.resolved_at != null) timestamp = decided.resolved_at;
   const acceptedBy = decided?.resolved_by_name;
-  // A merge commit is written by the accepter and is right as it is. One
-  // carrying the proposer is right only if they accepted it themselves;
-  // the row keeps the accepter's name but no client id.
+  // A commit carrying the proposer is right only if they accepted it
+  // themselves; the row keeps the accepter's name but no client id.
   if (acceptedBy && meta.clientId === decided.author_client_id && acceptedBy !== actorDisplayName) {
     actor = { client_id: null, display_name: acceptedBy };
+  } else if (
+    !decided &&
+    meta.action === 'accept-proposal' &&
+    meta.proposalId &&
+    (await store.isProposalCommit(doc, meta.proposalId, entry.oid))
+  ) {
+    // Undoing an accept clears the row, and with it the only record of who
+    // made a fast-forwarded one. Naming the proposer would be a guess.
+    actor = { client_id: null, display_name: null };
   }
 
   return {
