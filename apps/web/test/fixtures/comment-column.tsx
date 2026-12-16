@@ -58,15 +58,18 @@ function thread(id: string, block: string): Thread {
 
 const noop = async () => {};
 const action = async () => ({ ok: true as const });
-const stacking = !new URLSearchParams(location.search).has('nostack');
+const params = new URLSearchParams(location.search);
+const stacking = !params.has('nostack');
+/** Cards whose text is gone from the document, piled up below the rest. */
+const home = params.has('unanchored') ? 'gone' : 'b1';
 
 function Column() {
   const docRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [threads, setThreads] = useState(() => [
-    thread('a', 'b1'),
-    thread('b', 'b1'),
-    thread('c', 'b1'),
+    thread('a', home),
+    thread('b', home),
+    thread('c', home),
   ]);
   const [pending, setPending] = useState<CommentAnchor | null>(null);
   const [scope, setScope] = useState('all');

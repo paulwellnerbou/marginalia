@@ -64,8 +64,8 @@ export function useCardGlide({
 
       const scrollTop = scroll.scrollTop;
       const textMoved = [...committed.current].some(([id, to]) => {
-        const was = from.get(id);
-        return was !== undefined && Math.abs(was.anchor - to.anchor) > 1;
+        const before = from.get(id)?.anchor ?? null;
+        return before !== null && to.anchor !== null && Math.abs(before - to.anchor) > 1;
       });
       const moves: { slot: Element; offset: number }[] = [];
       for (const [id, to] of committed.current) {

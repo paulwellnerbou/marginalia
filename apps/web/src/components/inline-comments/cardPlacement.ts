@@ -10,8 +10,8 @@ export interface CardPlacement {
   stickyTop: number | null;
   /** Pulled out of the stack to stay on screen — see the composer's clamp. */
   lifted: boolean;
-  /** Top of the text the card belongs to. */
-  anchor: number;
+  /** Top of the text the card belongs to, or null when the document has none. */
+  anchor: number | null;
   phase: PresencePhase;
 }
 

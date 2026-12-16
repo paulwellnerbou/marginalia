@@ -153,6 +153,13 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
       });
     }
 
+    test('cards without a place in the text close the gap too', async () => {
+      await open('?nostack&unanchored');
+      const frames = await record('remove', 'a');
+      expectGlide(tops(frames, 'b'), 'up');
+      expectGlide(tops(frames, 'c'), 'up');
+    });
+
     test('a new card fades in while the stack makes room', async () => {
       await open();
       const frames = await record('insert', 'new');

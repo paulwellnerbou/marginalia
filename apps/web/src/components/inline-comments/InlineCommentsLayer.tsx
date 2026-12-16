@@ -403,6 +403,8 @@ export function InlineCommentsLayer({
   const cardEls = useRef<Map<string, HTMLDivElement>>(new Map());
   const cardHeights = useRef<Map<string, number>>(new Map());
   const naturalTops = useRef<Map<string, number>>(new Map());
+  /** Cards whose natural top is a made-up spot below the rest. */
+  const unanchoredIds = useRef<ReadonlySet<string>>(new Set());
   /** Where the last commit put each card, which is where a leaving one stays. */
   const committedPlacements = useRef<ReadonlyMap<string, CardPlacement>>(new Map());
   const observerRef = useRef<ResizeObserver | null>(null);
@@ -593,6 +595,7 @@ export function InlineCommentsLayer({
     // Second pass: stack any unanchored / orphaned items beneath the
     // last anchored card in document order, so they don't all collide
     // at scroll-y=0 with each other or with anchored content.
+    unanchoredIds.current = new Set(unanchored.map((item) => item.id));
     let orphanY = maxBottom + STACK_GAP_PX;
     for (const { id, height } of unanchored) {
       const prev = naturalTops.current.get(id);
@@ -1066,6 +1069,7 @@ export function InlineCommentsLayer({
   function placeCard(id: string, k: number, phase: PresencePhase): CardPlacement {
     const naturalTop = orderedMetrics.anchors[k] ?? 0;
     const cardHeight = orderedMetrics.heights[k] ?? 96;
+    const anchor = unanchoredIds.current.has(id) ? null : naturalTop;
     const { epoch, isSticky } = globalState;
 
     let containerTop: number;
@@ -1130,7 +1134,7 @@ export function InlineCommentsLayer({
           cardHeight,
           stickyTop,
           lifted,
-          anchor: naturalTop,
+          anchor,
           phase,
         },
         viewport.top,
@@ -1152,7 +1156,7 @@ export function InlineCommentsLayer({
       cardHeight,
       stickyTop,
       lifted,
-      anchor: naturalTop,
+      anchor,
       phase,
     };
   }
