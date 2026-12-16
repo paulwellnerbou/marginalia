@@ -529,7 +529,8 @@ export class GitStore {
   }
 
   /**
-   * Commits that changed the doc file, newest first.
+   * Commits that changed the doc file, newest first. Accepts are listed
+   * even when the text was already in, so each can be seen and undone.
    *
    * Follows first parents only, which is the line of versions the
    * document itself went through. The second parent of a three-way accept
@@ -538,8 +539,8 @@ export class GitStore {
    * parent, lists it as an accept by the proposer.
    *
    * `depth` bounds the walk for callers that only want the newest few
-   * entries. It counts entries, not commits visited, so commits that left
-   * the file untouched don't consume it. Worth bounding: unbounded, this
+   * entries. It counts entries, not commits visited, so commits that are
+   * not listed don't consume it. Worth bounding: unbounded, this
    * inflates every commit and tree on main, which on a doc with hundreds
    * of revisions costs more than the rest of the request put together.
    */
@@ -562,7 +563,8 @@ export class GitStore {
       const { oid, commit, fileOid } = current;
       const parentOid = commit.parent[0];
       const parent = parentOid ? await load(parentOid) : null;
-      if (fileOid && fileOid !== parent?.fileOid) {
+      const listed = fileOid !== parent?.fileOid || commit.message.startsWith(ACCEPT_SUBJECT);
+      if (fileOid && listed) {
         entries.push({
           oid,
           message: commit.message,
@@ -1033,6 +1035,11 @@ export class GitStore {
         `X-Marginalia-Proposal-ID: ${proposalId}\n`;
       const mainBefore = await git.resolveRef({ fs, dir, ref: 'main' });
       const sourceBefore = this.read(doc);
+      // The process may have died between moving main and the checkout.
+      const landed = async (): Promise<MergeProposalResult> => {
+        await checkoutMovedMain(dir, this.filename(doc.format), mainBefore, sourceBefore);
+        return { ok: true, oid: mainBefore };
+      };
       let conflict: ProposalMergeConflict = {
         filepaths: [this.filename(doc.format)],
         bothModified: [this.filename(doc.format)],
@@ -1041,9 +1048,7 @@ export class GitStore {
       };
       try {
         const tipOid = await git.resolveRef({ fs, dir, ref: refName });
-        if (await isAcceptAtTip(dir, proposalId, mainBefore, tipOid)) {
-          return { ok: true, oid: mainBefore };
-        }
+        if (await isAcceptAtTip(dir, proposalId, mainBefore, tipOid)) return await landed();
         const { commit: tip } = await git.readCommit({ fs, dir, oid: tipOid });
         let oid: string | null;
         if (tip.parent[0] === mainBefore) {
@@ -1103,7 +1108,13 @@ export class GitStore {
           ? { ok: false, reason: 'unavailable' }
           : { ok: false, reason: 'conflict', conflict };
       }
-      if (nativeMerge.after === nativeMerge.before) return { ok: true, oid: mainBefore };
+      if (nativeMerge.after === nativeMerge.before) {
+        const { commit: main } = await git.readCommit({ fs, dir, oid: mainBefore });
+        if (isAcceptOf(main.message, proposalId)) return landed();
+        // Committed below all the same. Undoing an accept goes back to its
+        // parent, so recording main's tip as the accept would have the undo
+        // take out whatever edit that is.
+      }
       const oid = await commitFile(dir, this.filename(doc.format), nativeMerge.after, () =>
         git.commit({ fs, dir, message, author }),
       );
@@ -1416,6 +1427,12 @@ function proposalRef(proposalId: string): string {
   return `refs/proposals/${proposalId}`;
 }
 
+const ACCEPT_SUBJECT = 'accept-proposal: ';
+
+function isAcceptOf(message: string, proposalId: string): boolean {
+  return message.startsWith(`${ACCEPT_SUBJECT}${proposalId}\n`);
+}
+
 /**
  * Whether main's tip is the accept of the proposal as it stands. An accept
  * is committed before the database records it, so one cut short in between
@@ -1430,7 +1447,7 @@ async function isAcceptAtTip(
 ): Promise<boolean> {
   if (mainOid === tipOid) return true;
   const { commit: main } = await git.readCommit({ fs, dir, oid: mainOid });
-  if (!main.message.startsWith(`accept-proposal: ${proposalId}\n`)) return false;
+  if (!isAcceptOf(main.message, proposalId)) return false;
   if (main.parent[1] === tipOid) return true;
   const { commit: tip } = await git.readCommit({ fs, dir, oid: tipOid });
   return main.tree === tip.tree && main.parent[0] === tip.parent[0];

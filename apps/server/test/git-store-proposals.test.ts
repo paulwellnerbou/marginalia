@@ -214,6 +214,33 @@ Para C baseline.
     expect(store.read(doc)).toBe(revised);
   });
 
+  for (const merged of [false, true]) {
+    test(`accepting again updates a file left behind main, ${merged ? 'with' : 'without'} a merge`, async () => {
+      const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
+      await store.createProposalBranch(doc, await mainOid(), 'p1', proposed, author);
+      if (merged) {
+        await store.write(doc, INITIAL.replace('Title', 'New title'), author, 'update');
+      }
+      const before = await mainOid();
+      const landed = await store.mergeProposalBranch(doc, 'p1', author);
+      expect(landed).toMatchObject({ ok: true });
+      const accept = await mainOid();
+      const accepted = store.read(doc);
+
+      // What a process killed after main moved and before the checkout leaves.
+      for (const args of [
+        ['reset', '--hard', before],
+        ['update-ref', 'refs/heads/main', accept],
+      ]) {
+        expect(spawnSync('git', args, { cwd: store.repoDir(doc.uid) }).status).toBe(0);
+      }
+      expect(store.read(doc)).not.toBe(accepted);
+
+      expect(await store.mergeProposalBranch(doc, 'p1', author)).toEqual(landed);
+      expect(store.read(doc)).toBe(accepted);
+    });
+  }
+
   describe('accepting again after the accept was undone', () => {
     const proposed = INITIAL.replace('Para B baseline.', 'Para B accepted.');
     // Not the proposer: within one second, their accept is the same commit
@@ -262,6 +289,7 @@ Para C baseline.
           expect(await store.proposalMergeStatus(doc, 'p1')).toBe('clean');
           const result = await store.mergeProposalBranch(doc, 'p1', reviewer);
           expect(result).toEqual({ ok: true, oid: await mainOid() });
+          expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toEqual(result);
           expect(store.read(doc)).toBe(before.replace('Para B baseline.', 'Para B accepted.'));
           const [latest] = await store.history(doc);
           expect(latest?.message).toStartWith('accept-proposal: p1\n');
@@ -286,15 +314,19 @@ Para C baseline.
         expect(store.read(doc)).toBe(rewritten);
       });
 
-      test(`adds nothing while the change is still in, first accepted ${form}`, async () => {
+      test(`gets its own history entry while the change is still in, first accepted ${form}`, async () => {
         await accept();
         const edited = store.read(doc).replace('Para C baseline.', 'Para C edited.');
         await store.write(doc, edited, author, 'update');
         const before = await store.history(doc);
 
-        expect(await store.mergeProposalBranch(doc, 'p1', reviewer)).toMatchObject({ ok: true });
+        const result = await store.mergeProposalBranch(doc, 'p1', reviewer);
+        expect(result).toEqual({ ok: true, oid: await mainOid() });
         expect(store.read(doc)).toBe(edited);
-        expect(await store.history(doc)).toEqual(before);
+        const [latest, ...rest] = await store.history(doc);
+        expect(latest).toMatchObject({ oid: await mainOid(), author: { name: 'bob' } });
+        expect(latest?.message).toStartWith('accept-proposal: p1\n');
+        expect(rest).toEqual(before);
       });
     }
   });

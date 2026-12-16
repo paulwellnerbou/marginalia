@@ -2653,6 +2653,45 @@ describe('documents API', () => {
     });
   }
 
+  for (const undoneBefore of [false, true]) {
+    test(`undoing an accept that added no text leaves later edits alone${undoneBefore ? ', second accept' : ''}`, async () => {
+      const rest = '\n\none\n\ntwo\n\nthree\n\n';
+      const { created, threadId } = await seedProposal(
+        `# Title\n\nalpha${rest}omega\n`,
+        'alpha',
+        'alpha\n\nbeta',
+      );
+      const headers = withInvite(headersFor(CLIENT_A), created.admin_invite.token);
+      const reopen = () =>
+        app.hono.fetch(
+          new Request(`http://test/api/documents/${created.uid}/threads/${threadId}/respond`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ action: 'reopen' }),
+          }),
+        );
+      if (undoneBefore) {
+        expect((await acceptThread(created, threadId)).status).toBe(200);
+        expect((await reopen()).status).toBe(200);
+      }
+      // Someone types the proposed text themselves, then edits elsewhere.
+      await saveSource(created, `# Title\n\nalpha\n\nbeta${rest}omega\n`);
+      const edited = `# Title\n\nalpha\n\nbeta${rest}omega edited\n`;
+      await saveSource(created, edited);
+
+      expect((await acceptThread(created, threadId)).status).toBe(200);
+      expect(await readSource(created)).toBe(edited);
+      const res = await app.hono.fetch(
+        new Request(`http://test/api/documents/${created.uid}/history`, { headers }),
+      );
+      const { history } = (await res.json()) as { history: Array<{ action: string }> };
+      expect(history[0]?.action).toBe('accept-proposal');
+
+      expect((await reopen()).status).toBe(200);
+      expect(await readSource(created)).toBe(edited);
+    });
+  }
+
   test('PATCH proposal.proposed_text revises the branch in place; accept applies the new text', async () => {
     const source = '# Title\n\nalpha';
     const { created, threadId } = await seedProposal(source, 'alpha', 'beta');
