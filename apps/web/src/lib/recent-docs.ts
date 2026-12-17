@@ -47,6 +47,8 @@ export interface RecentDoc {
   rings?: string[];
   /** The person's own tags, synced through the rings holding it. */
   tags?: string[];
+  /** The one group it is filed under, synced like the tags. */
+  group?: string;
   /** Plain text of the summary and about regions, as a ring last reported them. */
   summary?: string;
   about?: string;
@@ -107,6 +109,7 @@ export function recordVisit(doc: RecentDoc): void {
   // The visit says nothing about rings, tags or the ring-reported texts.
   const rings = doc.rings ?? prev?.rings;
   const tags = doc.tags ?? prev?.tags;
+  const group = doc.group ?? prev?.group;
   const summary = doc.summary ?? prev?.summary;
   const about = doc.about ?? prev?.about;
   const list = all.filter((d) => d.uid !== doc.uid);
@@ -114,10 +117,36 @@ export function recordVisit(doc: RecentDoc): void {
     ...doc,
     ...(rings?.length ? { rings } : {}),
     ...(tags?.length ? { tags } : {}),
+    ...(group ? { group } : {}),
     ...(summary ? { summary } : {}),
     ...(about ? { about } : {}),
   });
   save(list);
+}
+
+/** Put a document in a group in the local list, or in none. */
+export function setRecentDocGroup(uid: string, group: string | null): void {
+  save(
+    loadRecentDocs().map((d) => {
+      if (d.uid !== uid) return d;
+      const { group: _, ...rest } = d;
+      return group ? { ...rest, group } : rest;
+    }),
+  );
+}
+
+/** Every group in use, in the spelling first seen, alphabetically. */
+export function allGroups(docs: readonly RecentDoc[]): string[] {
+  return uniqueNames(docs.flatMap((doc) => (doc.group ? [doc.group] : [])));
+}
+
+/** Names once each, ignoring case, in the spelling first seen, alphabetically. */
+export function uniqueNames(names: Iterable<string>): string[] {
+  const seen = new Map<string, string>();
+  for (const name of names) {
+    if (!seen.has(name.toLocaleLowerCase())) seen.set(name.toLocaleLowerCase(), name);
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
 /** Replace a document's tags in the local list. */
@@ -261,6 +290,8 @@ export function mergeKeyringDocs(
     acknowledgeRemovals?: boolean;
     /** A document's tags across every ring that answered, from a pull of them all. */
     tagsOf?: (uid: string) => string[] | undefined;
+    /** Likewise its group; null for none, undefined when no ring said. */
+    groupOf?: (uid: string) => string | null | undefined;
   } = {},
 ): RecentDoc[] {
   const byUid = new Map(loadRecentDocs().map((d) => [d.uid, d]));
@@ -289,6 +320,14 @@ export function mergeKeyringDocs(
         : inOtherRings
           ? unionTags(entry.tags, local?.tags ?? [])
           : entry.tags);
+    // One group, so no union: a ring that names one beats one that names none.
+    const fromPull = opts.groupOf?.(entry.doc_uid);
+    const group =
+      fromPull !== undefined
+        ? fromPull
+        : entry.group === undefined
+          ? (local?.group ?? null)
+          : (entry.group ?? (inOtherRings ? (local?.group ?? null) : null));
     const summary = entry.summary !== undefined ? entry.summary : (local?.summary ?? null);
     const about = entry.about !== undefined ? entry.about : (local?.about ?? null);
     const merged: RecentDoc = {
@@ -305,6 +344,7 @@ export function mergeKeyringDocs(
       invite_token: entry.invite_token,
       ...(cover ? { cover } : {}),
       ...(tags?.length ? { tags } : {}),
+      ...(group ? { group } : {}),
       ...(summary ? { summary } : {}),
       ...(about ? { about } : {}),
       // The server's answer when it gives one (null: stands alone); an
@@ -425,6 +465,7 @@ function coerceRecentDoc(v: unknown): RecentDoc[] {
       ...out,
       ...(rings.length ? { rings } : {}),
       ...(tags.length ? { tags } : {}),
+      ...(typeof r.group === 'string' && r.group ? { group: r.group } : {}),
       ...(typeof r.summary === 'string' && r.summary ? { summary: r.summary } : {}),
       ...(typeof r.about === 'string' && r.about ? { about: r.about } : {}),
     },

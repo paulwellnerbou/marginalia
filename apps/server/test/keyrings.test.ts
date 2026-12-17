@@ -43,6 +43,7 @@ interface KeyringWire {
     password_protected: boolean;
     cover: { ref_name: string; asset_id: string; mime: string } | null;
     tags?: string[];
+    group?: string | null;
     summary?: string | null;
     about?: string | null;
   }>;
@@ -1004,6 +1005,62 @@ describe('keyrings API', () => {
     const doc = await upload(LAPTOP);
     const ring = await createKeyring(LAPTOP);
     expect((await patchTags(ring.token, doc.uid, ['x'])).status).toBe(404);
+  });
+
+  async function patchDoc(token: string, docUid: string, body: unknown): Promise<Response> {
+    return app.hono.fetch(
+      new Request(`http://test/api/keyrings/self/docs/${docUid}`, {
+        method: 'PATCH',
+        headers: ringHeaders(LAPTOP, token),
+        body: JSON.stringify(body),
+      }),
+    );
+  }
+
+  test('a group set on one device reaches the other, and leaves the tags alone', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token },
+    ]);
+    expect(ring.docs[0]?.group).toBeNull();
+    await patchTags(ring.token, doc.uid, ['draft']);
+
+    const res = await patchDoc(ring.token, doc.uid, { group: '  Second   draft ' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ tags: ['draft'], group: 'Second draft' });
+    const pulled = (await pull(ring.token)).docs[0];
+    expect(pulled?.group).toBe('Second draft');
+    expect(pulled?.tags).toEqual(['draft']);
+
+    // Tags alone keep the group; a blank group clears it.
+    await patchTags(ring.token, doc.uid, []);
+    expect((await pull(ring.token)).docs[0]?.group).toBe('Second draft');
+    expect((await patchDoc(ring.token, doc.uid, { group: ' ' })).status).toBe(200);
+    expect((await pull(ring.token)).docs[0]?.group).toBeNull();
+  });
+
+  test('a visit keeps the ring’s group; a document joining the ring brings its own', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token, group: 'Novels' } as never,
+    ]);
+    expect(ring.docs[0]?.group).toBe('Novels');
+    await putDoc(ring.token, doc.uid, { invite_token: doc.admin_invite.token });
+    expect((await pull(ring.token)).docs[0]?.group).toBe('Novels');
+    await putDoc(ring.token, doc.uid, { invite_token: doc.admin_invite.token, group: null });
+    expect((await pull(ring.token)).docs[0]?.group).toBeNull();
+  });
+
+  test('a group that is not a short name is refused, and so is a patch naming nothing', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token },
+    ]);
+    expect((await patchDoc(ring.token, doc.uid, { group: 3 })).status).toBe(400);
+    expect((await patchDoc(ring.token, doc.uid, { group: 'x'.repeat(61) })).status).toBe(400);
+    expect((await patchDoc(ring.token, doc.uid, {})).status).toBe(400);
+    const elsewhere = await upload(LAPTOP);
+    expect((await patchDoc(ring.token, elsewhere.uid, { group: 'x' })).status).toBe(404);
   });
 
   test('the listing carries summary and about as plain text, following edits', async () => {

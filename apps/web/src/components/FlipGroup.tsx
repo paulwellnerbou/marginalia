@@ -4,7 +4,9 @@ import { ROW_PRESENCE_MS } from './inline-comments/useRowPresence.js';
 
 const EASING = 'cubic-bezier(0.4, 0, 0.2, 1)';
 const ENTER_MS = 220;
-const EXIT_MS = 180;
+/** Arrivals wait this long, so what makes room for them is mostly out of the way. */
+const ENTER_DELAY_MS = 70;
+const EXIT_MS = 160;
 /** More leaving at once than this is a list remade; the rest just go. */
 const MAX_GHOSTS = 40;
 const ANIMATION_ID = 'flip';
@@ -96,7 +98,13 @@ export class FlipGroup extends Component<{ children: ReactNode; className?: stri
           { opacity: 0, transform: 'scale(0.96)' },
           { opacity: 1, transform: 'none' },
         ],
-        { duration: ENTER_MS, easing: 'ease-out', id: ANIMATION_ID },
+        {
+          duration: ENTER_MS,
+          delay: ENTER_DELAY_MS,
+          easing: 'ease-out',
+          fill: 'backwards',
+          id: ANIMATION_ID,
+        },
       );
     }
     const origin = root.getBoundingClientRect();
@@ -190,7 +198,8 @@ function fadeOutGhost(
       { opacity, transform: 'none' },
       { opacity: 0, transform: 'scale(0.96)' },
     ],
-    { duration: EXIT_MS * opacity, easing: 'ease-in', fill: 'forwards' },
+    // Mostly gone early, before what slides into its place arrives on it.
+    { duration: EXIT_MS * opacity, easing: 'ease-out', fill: 'forwards' },
   );
   // Removed on cancel too, and by a timer in case a hidden tab never finishes it.
   const remove = () => ghost.remove();

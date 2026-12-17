@@ -569,6 +569,7 @@ export interface KeyringDocRow {
   title: string | null;
   added_at: number;
   tags: string | null;
+  group_name: string | null;
 }
 
 export interface KeyringAgentRow {
@@ -809,6 +810,8 @@ export function openDatabase(path: string): Database {
   ensureColumn(db, 'keyrings', 'label', 'TEXT');
   // JSON array of the person's tags for the document in this ring; NULL for none.
   ensureColumn(db, 'keyring_docs', 'tags', 'TEXT');
+  // The one group the person filed the document under in this ring; NULL for none.
+  ensureColumn(db, 'keyring_docs', 'group_name', 'TEXT');
   ensureColumn(db, 'document_assets', 'mime', "TEXT NOT NULL DEFAULT 'application/octet-stream'");
   ensureColumn(db, 'documents', 'repo_dir', "TEXT NOT NULL DEFAULT ''");
   // Backfill per-doc repo subpath. Always = uid for now; the legacy

@@ -27,6 +27,55 @@ export function normalizeTags(raw: readonly string[]): string[] {
   return out.slice(0, MAX_TAGS);
 }
 
+/** The server's limit (`parseGroup` in routes/keyrings.ts). */
+export const MAX_GROUP_LENGTH = 60;
+
+/** A group as the server stores it, or null for none. */
+export function normalizeGroup(raw: string): string | null {
+  const group = raw.trim().replace(/\s+/g, ' ').slice(0, MAX_GROUP_LENGTH);
+  return group || null;
+}
+
+/** The group named as `typed`, spelled as it already is when it exists. */
+export function matchGroup(typed: string, known: readonly string[]): string | null {
+  const group = normalizeGroup(typed);
+  if (!group) return null;
+  const key = group.toLocaleLowerCase();
+  return known.find((g) => g.toLocaleLowerCase() === key) ?? group;
+}
+
+export interface DocGroupSection {
+  /** Null for the cards in no group. */
+  group: string | null;
+  /** Stable across spellings, for remembering whether it is folded. */
+  key: string;
+  groups: RecentGroup[];
+}
+
+/**
+ * The cards by the group of their main document, groups alphabetically
+ * and the cards in none last. Null when no card has a group, so a list
+ * nobody has grouped stays one plain list.
+ */
+export function sectionByGroup(groups: readonly RecentGroup[]): DocGroupSection[] | null {
+  if (!groups.some(({ doc }) => doc.group)) return null;
+  const byKey = new Map<string, DocGroupSection>();
+  for (const card of groups) {
+    const name = card.doc.group ?? null;
+    const key = name ? name.toLocaleLowerCase() : '';
+    const section = byKey.get(key) ?? { group: name, key, groups: [] };
+    section.groups.push(card);
+    byKey.set(key, section);
+  }
+  return [...byKey.values()].sort((a, b) =>
+    a.group === null
+      ? 1
+      : b.group === null
+        ? -1
+        : a.group.localeCompare(b.group, undefined, { sensitivity: 'base' }),
+  );
+}
+
 export function tagKey(tag: string): string {
   return tag.toLocaleLowerCase();
 }
@@ -62,9 +111,14 @@ export function isFiltering(filter: DocFilter): boolean {
  */
 export function searchText(doc: RecentDoc, projectLabels: readonly string[]): string {
   return fold(
-    [doc.title, ...(doc.tags ?? []), ...projectLabels, doc.summary ?? '', doc.about ?? ''].join(
-      '\n',
-    ),
+    [
+      doc.title,
+      doc.group ?? '',
+      ...(doc.tags ?? []),
+      ...projectLabels,
+      doc.summary ?? '',
+      doc.about ?? '',
+    ].join('\n'),
   );
 }
 
@@ -129,6 +183,32 @@ export function sectionByProject<P extends { id: string }>(
 export type DocLayout = 'tiles' | 'list';
 
 const LAYOUT_KEY = 'marginalia.home.layout';
+const FOLDED_KEY = 'marginalia.home.foldedGroups';
+
+/** Groups folded on this device, by `foldKey`. */
+export function loadFoldedGroups(): Set<string> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(FOLDED_KEY) ?? '[]') as unknown;
+    return new Set(
+      Array.isArray(parsed) ? parsed.filter((k): k is string => typeof k === 'string') : [],
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveFoldedGroups(folded: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(FOLDED_KEY, JSON.stringify([...folded]));
+  } catch {
+    // Remembered for this page only.
+  }
+}
+
+/** A group within the list shown: a project's, or the whole list's. */
+export function foldKey(list: string, groupKey: string): string {
+  return `${list}/${groupKey}`;
+}
 
 export function loadDocLayout(): DocLayout {
   try {

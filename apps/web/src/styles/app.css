@@ -3691,20 +3691,19 @@ button.primary:disabled {
 .doc-tag-remove:focus-visible {
   background: var(--accent-a5);
 }
+/* Coloured inline in the tag's own colour. */
 .doc-tag-suggestion {
   font: inherit;
   font-size: var(--font-size-1);
   padding: 0.05rem 0.45rem;
-  border: 1px dashed var(--gray-a7);
-  border-radius: 999px;
+  border: 1px dashed;
+  border-radius: var(--radius-2);
   background: transparent;
-  color: var(--gray-11);
   cursor: pointer;
 }
 .doc-tag-suggestion:hover,
 .doc-tag-suggestion:focus-visible {
-  border-color: var(--accent-8);
-  color: var(--accent-11);
+  background: var(--gray-a3);
 }
 
 /* List layout: one row per card, sharing the card's link overlay and
@@ -3772,6 +3771,57 @@ button.primary:disabled {
   .doc-row-opened {
     display: none;
   }
+}
+
+/* A group inside the list: a header that folds its documents away. */
+.doc-group-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  margin: 0 0 0.5rem;
+  padding: 0.3rem 0.4rem;
+  border: none;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--gray-12);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.doc-group-head:hover {
+  background: var(--gray-a3);
+}
+.doc-group-head:focus-visible {
+  outline: 2px solid var(--accent-8);
+  outline-offset: 1px;
+}
+.doc-group-head[aria-expanded="false"] {
+  margin-bottom: 0;
+}
+.doc-group-chevron {
+  flex-shrink: 0;
+  color: var(--gray-10);
+  transition: transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.doc-group-head[aria-expanded="true"] .doc-group-chevron {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .doc-group-chevron {
+    transition: none;
+  }
+}
+.doc-group-none {
+  color: var(--gray-11);
+  font-style: italic;
+}
+.doc-group-suggestion {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--gray-11);
+  border-color: var(--gray-a7);
 }
 
 .doc-section-head {

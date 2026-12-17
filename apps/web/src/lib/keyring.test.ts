@@ -861,3 +861,49 @@ test('quick tag edits reach every ring in the order they were made', async () =>
   }
   expect(order).toEqual(['tok-a:x', 'tok-b:x', 'tok-a:x,y', 'tok-b:x,y']);
 });
+
+function groupedDoc(uid: string, group: string | null | undefined) {
+  return { ...taggedDoc(uid, undefined), ...(group === undefined ? {} : { group }) };
+}
+
+test('a document in two rings keeps the group one of them names', async () => {
+  const { pullKeyring } = await import('./keyring.js');
+  const { loadRecentDocs } = await import('./recent-docs.js');
+  storeTaggedRings();
+  stubTaggedRings({ 'tok-a': [groupedDoc('d1', 'Novels')], 'tok-b': [groupedDoc('d1', null)] });
+  await pullKeyring();
+  expect(loadRecentDocs()[0]?.group).toBe('Novels');
+});
+
+test('a group cleared on another device stays cleared; an older server leaves it be', async () => {
+  const { pullKeyring } = await import('./keyring.js');
+  const { loadRecentDocs } = await import('./recent-docs.js');
+  storeTaggedRings();
+  stubTaggedRings({ 'tok-a': [groupedDoc('d1', 'Novels')], 'tok-b': [groupedDoc('d1', 'Novels')] });
+  await pullKeyring();
+  stubTaggedRings({
+    'tok-a': [groupedDoc('d1', undefined)],
+    'tok-b': [groupedDoc('d1', undefined)],
+  });
+  await pullKeyring();
+  expect(loadRecentDocs()[0]?.group).toBe('Novels');
+  stubTaggedRings({ 'tok-a': [groupedDoc('d1', null)], 'tok-b': [groupedDoc('d1', null)] });
+  await pullKeyring();
+  expect(loadRecentDocs()[0]?.group).toBeUndefined();
+});
+
+test('a group is written to every ring holding the document, tags left out', async () => {
+  const { pullKeyring, setDocGroup } = await import('./keyring.js');
+  const { loadRecentDocs } = await import('./recent-docs.js');
+  storeTaggedRings();
+  stubTaggedRings({ 'tok-a': [groupedDoc('d1', null)], 'tok-b': [groupedDoc('d1', null)] });
+  await pullKeyring();
+  const sent: string[] = [];
+  (globalThis as { fetch?: unknown }).fetch = (_url: string, init?: RequestInit) => {
+    sent.push(`${new Headers(init?.headers).get('x-marginalia-keyring')} ${String(init?.body)}`);
+    return Promise.resolve(new Response('{}', { status: 200 }));
+  };
+  await setDocGroup('d1', 'Essays');
+  expect(sent).toEqual(['tok-a {"group":"Essays"}', 'tok-b {"group":"Essays"}']);
+  expect(loadRecentDocs()[0]?.group).toBe('Essays');
+});

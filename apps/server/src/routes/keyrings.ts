@@ -77,6 +77,8 @@ interface KeyringDocWire {
   added_at: number;
   /** The person's own labels for the document, in this ring. */
   tags: string[];
+  /** The one group the person filed it under in this ring, if any. */
+  group: string | null;
   /** Plain text of the source's summary and about regions, to search by. */
   summary: string | null;
   about: string | null;
@@ -193,9 +195,17 @@ async function createKeyring(c: Context, { db, config, store }: KeyringDeps, lim
     if (!inviteMatchesDoc(db, seed.doc_uid, seed.invite_token)) continue;
     db.prepare(
       `INSERT OR REPLACE INTO keyring_docs
-         (keyring_token, doc_uid, invite_token, title, added_at, tags)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(token, seed.doc_uid, seed.invite_token, seed.title, now, storedTags(seed.tags ?? []));
+         (keyring_token, doc_uid, invite_token, title, added_at, tags, group_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      token,
+      seed.doc_uid,
+      seed.invite_token,
+      seed.title,
+      now,
+      storedTags(seed.tags ?? []),
+      seed.group ?? null,
+    );
   }
 
   c.header('Cache-Control', 'no-store');
@@ -387,11 +397,15 @@ async function putKeyringDoc(c: Context, { db }: KeyringDeps) {
   const keep = kind !== 'admin' && !!held && inviteKind(db, docUid, held.invite_token) === 'admin';
 
   const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) || null : null;
-  // Absent leaves the ring's tags alone: a visit pushes the link, not what this device last knew of them.
+  // Absent leaves the ring's tags and group alone: a visit pushes the link,
+  // not what this device last knew of them.
   const tags = 'tags' in body ? parseTags(body.tags) : undefined;
   if (tags === null) return c.json({ error: 'invalid-tags' }, 400);
+  const group = 'group' in body ? parseGroup(body.group) : KEEP;
+  if (group === undefined) return c.json({ error: 'invalid-group' }, 400);
   const stored = keep && held ? held.invite_token : inviteToken;
-  if (upsertKeyringDoc(db, ring.token, docUid, stored, title, tags) === 'full') {
+  const filing = { ...(tags ? { tags } : {}), ...(group === KEEP ? {} : { group }) };
+  if (upsertKeyringDoc(db, ring.token, docUid, stored, title, filing) === 'full') {
     return c.json({ error: 'keyring-full' }, 409);
   }
   revokeUncoveredAgentInvites(db, ring.token, docUid);
@@ -401,7 +415,10 @@ async function putKeyringDoc(c: Context, { db }: KeyringDeps) {
 
 // --- PATCH /api/keyrings/self/docs/:uid ------------------------------
 
-/** Set a document's tags in this ring. The list replaces the one held. */
+/**
+ * Set a document's tags or group in this ring, or both. Each given replaces
+ * the one held; one left out stays as it is.
+ */
 async function patchKeyringDoc(c: Context, { db }: KeyringDeps) {
   const ring = readKeyringRow(db, c);
   if (!ring) return c.json({ error: 'not-found' }, 404);
@@ -409,16 +426,25 @@ async function patchKeyringDoc(c: Context, { db }: KeyringDeps) {
   if (!docUid) return c.json({ error: 'not-found' }, 404);
 
   const body = await safeJson(c);
-  if (!body || !('tags' in body)) return c.json({ error: 'invalid-body' }, 400);
-  const tags = parseTags(body.tags);
+  if (!body || !('tags' in body || 'group' in body)) {
+    return c.json({ error: 'invalid-body' }, 400);
+  }
+  const tags = 'tags' in body ? parseTags(body.tags) : undefined;
   if (tags === null) return c.json({ error: 'invalid-tags' }, 400);
+  const group = 'group' in body ? parseGroup(body.group) : KEEP;
+  if (group === undefined) return c.json({ error: 'invalid-group' }, 400);
 
-  const res = db
-    .prepare('UPDATE keyring_docs SET tags = ? WHERE keyring_token = ? AND doc_uid = ?')
-    .run(storedTags(tags), ring.token, docUid);
-  if (res.changes === 0) return c.json({ error: 'not-found' }, 404);
+  const held = db
+    .prepare('SELECT tags, group_name FROM keyring_docs WHERE keyring_token = ? AND doc_uid = ?')
+    .get(ring.token, docUid) as { tags: string | null; group_name: string | null } | null;
+  if (!held) return c.json({ error: 'not-found' }, 404);
+  const nextTags = tags ?? readTags(held.tags);
+  const nextGroup = group === KEEP ? held.group_name : group;
+  db.prepare(
+    'UPDATE keyring_docs SET tags = ?, group_name = ? WHERE keyring_token = ? AND doc_uid = ?',
+  ).run(storedTags(nextTags), nextGroup, ring.token, docUid);
   touch(db, ring.token);
-  return c.json({ tags });
+  return c.json({ tags: nextTags, group: nextGroup });
 }
 
 // --- DELETE /api/keyrings/self/docs/:uid -----------------------------
@@ -576,6 +602,23 @@ export function parseTags(raw: unknown): string[] | null {
   return out.length > MAX_TAGS ? null : out;
 }
 
+const MAX_GROUP_LENGTH = 60;
+
+/** Stands for a group the request did not mention, as against one it cleared. */
+const KEEP: unique symbol = Symbol('keep');
+
+/**
+ * A group, trimmed with inner whitespace collapsed; null for none (null or
+ * blank); undefined when it is not an acceptable name.
+ */
+export function parseGroup(raw: unknown): string | null | undefined {
+  if (raw === null) return null;
+  if (typeof raw !== 'string') return undefined;
+  const group = raw.trim().replace(/\s+/g, ' ');
+  if (!group) return null;
+  return group.length > MAX_GROUP_LENGTH ? undefined : group;
+}
+
 function storedTags(tags: readonly string[]): string | null {
   return tags.length ? JSON.stringify(tags) : null;
 }
@@ -660,7 +703,7 @@ function sweepIdleKeyrings(db: Database, idleTtlMs: number): void {
 function listKeyringDocs(db: Database, store: GitStore, keyringToken: string): KeyringDocWire[] {
   const rows = db
     .prepare(
-      `SELECT kd.doc_uid, kd.invite_token, kd.title, kd.added_at, kd.tags,
+      `SELECT kd.doc_uid, kd.invite_token, kd.title, kd.added_at, kd.tags, kd.group_name,
               d.format, d.updated_at, d.folder_uid, gate.password_hash, d.cover_ref,
               i.role AS role,
               da.ref_name AS cover_ref_name, da.asset_id AS cover_asset_id,
@@ -686,6 +729,7 @@ function listKeyringDocs(db: Database, store: GitStore, keyringToken: string): K
     title: string | null;
     added_at: number;
     tags: string | null;
+    group_name: string | null;
     format: DocumentFormat;
     updated_at: number;
     folder_uid: string | null;
@@ -719,6 +763,7 @@ function listKeyringDocs(db: Database, store: GitStore, keyringToken: string): K
     updated_at: row.updated_at,
     added_at: row.added_at,
     tags: readTags(row.tags),
+    group: row.group_name,
     summary: texts.get(row.doc_uid)?.summary ?? null,
     about: texts.get(row.doc_uid)?.about ?? null,
     cover:
@@ -750,8 +795,8 @@ export function upsertKeyringDoc(
   docUid: string,
   inviteToken: string,
   title: string | null,
-  /** Replaces the ring's tags; undefined keeps them. */
-  tags?: readonly string[],
+  /** Replace the ring's tags or group; one left out keeps what the ring holds. */
+  filing: { tags?: readonly string[]; group?: string | null } = {},
 ): 'ok' | 'full' {
   const existing = db
     .prepare('SELECT 1 FROM keyring_docs WHERE keyring_token = ? AND doc_uid = ?')
@@ -763,13 +808,26 @@ export function upsertKeyringDoc(
     if (n >= MAX_KEYRING_DOCS) return 'full';
   }
   db.prepare(
-    `INSERT INTO keyring_docs (keyring_token, doc_uid, invite_token, title, added_at, tags)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO keyring_docs
+       (keyring_token, doc_uid, invite_token, title, added_at, tags, group_name)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(keyring_token, doc_uid)
        DO UPDATE SET invite_token = excluded.invite_token,
                      title = COALESCE(excluded.title, keyring_docs.title),
-                     tags = CASE WHEN ? THEN excluded.tags ELSE keyring_docs.tags END`,
-  ).run(ringToken, docUid, inviteToken, title, Date.now(), storedTags(tags ?? []), tags ? 1 : 0);
+                     tags = CASE WHEN ? THEN excluded.tags ELSE keyring_docs.tags END,
+                     group_name = CASE WHEN ? THEN excluded.group_name
+                                       ELSE keyring_docs.group_name END`,
+  ).run(
+    ringToken,
+    docUid,
+    inviteToken,
+    title,
+    Date.now(),
+    storedTags(filing.tags ?? []),
+    filing.group ?? null,
+    filing.tags ? 1 : 0,
+    filing.group !== undefined ? 1 : 0,
+  );
   touch(db, ringToken);
   return 'ok';
 }
@@ -796,6 +854,7 @@ interface DocSeed {
   invite_token: string;
   title: string | null;
   tags: string[] | null;
+  group: string | null;
 }
 
 function parseDocSeeds(v: unknown): DocSeed[] {
@@ -811,6 +870,7 @@ function parseDocSeeds(v: unknown): DocSeed[] {
       invite_token: e.invite_token,
       title: typeof e.title === 'string' ? e.title.trim().slice(0, 200) || null : null,
       tags: parseTags(e.tags),
+      group: parseGroup(e.group) ?? null,
     });
   }
   return out;

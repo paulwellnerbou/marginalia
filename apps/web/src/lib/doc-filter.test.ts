@@ -94,3 +94,64 @@ test('sections follow the projects, then the documents in none, leaving out empt
     [null, ['loose', 'gone']],
   ]);
 });
+
+test('a tag keeps its colour in any case, and tags do not all share one', async () => {
+  const { tagColor } = await import('../styles/theme.js');
+  expect(tagColor('Draft')).toBe(tagColor('draft'));
+  const colors = new Set(['draft', 'finance', 'historical', 'fiction', 'client a'].map(tagColor));
+  expect(colors.size).toBeGreaterThan(2);
+  for (const color of colors) expect(['blue', 'gray']).not.toContain(color);
+});
+
+test('tags shown together get colours of their own while the palette lasts', async () => {
+  const { assignTagColors } = await import('../styles/theme.js');
+  const tags = [
+    'Draft',
+    'Finance',
+    'Historical',
+    'Fiction',
+    'Client A',
+    'todo',
+    'review',
+    'urgent',
+  ];
+  const colors = assignTagColors(tags);
+  expect(new Set(colors.values()).size).toBe(8);
+  // The same set, in any order or case, gets the same colours.
+  const again = assignTagColors(tags.map((t) => t.toUpperCase()).reverse());
+  for (const [key, color] of colors) expect(again.get(key)).toBe(color);
+  // Past the palette, colours repeat rather than run out.
+  expect(assignTagColors([...tags, 'ninth']).get('ninth')).toBeDefined();
+});
+
+test('cards are sectioned by group, alphabetically, the ungrouped last', async () => {
+  const { sectionByGroup } = await import('./doc-filter.js');
+  const card = (uid: string, group?: string) => ({
+    doc: doc({ uid, ...(group ? { group } : {}) }),
+    companions: [],
+  });
+  expect(sectionByGroup([card('a'), card('b')])).toBeNull();
+  const sections = sectionByGroup([
+    card('a'),
+    card('b', 'novels'),
+    card('c', 'Essays'),
+    card('d', 'Novels'),
+  ]);
+  expect(sections?.map((s) => [s.group, s.key, s.groups.map((g) => g.doc.uid)])).toEqual([
+    ['Essays', 'essays', ['c']],
+    ['novels', 'novels', ['b', 'd']],
+    [null, '', ['a']],
+  ]);
+});
+
+test('a typed group takes the spelling of one that exists', async () => {
+  const { matchGroup } = await import('./doc-filter.js');
+  expect(matchGroup('  novels ', ['Essays', 'Novels'])).toBe('Novels');
+  expect(matchGroup('New  one', ['Novels'])).toBe('New one');
+  expect(matchGroup('   ', ['Novels'])).toBeNull();
+});
+
+test('search finds a document by its group', () => {
+  const d = doc({ title: 'Notes', group: 'Second draft' });
+  expect(docMatches(d, { words: searchWords('second'), tags: [] }, searchText(d, []))).toBe(true);
+});

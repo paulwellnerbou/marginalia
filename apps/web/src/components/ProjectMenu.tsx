@@ -41,7 +41,15 @@ export function ProjectMenu({
   // Only a document with a link of its own can be put in a ring.
   const filable: FilableDoc[] = docs.flatMap((d) =>
     d.invite_token
-      ? [{ uid: d.uid, invite_token: d.invite_token, title: d.title, tags: d.tags ?? [] }]
+      ? [
+          {
+            uid: d.uid,
+            invite_token: d.invite_token,
+            title: d.title,
+            tags: d.tags ?? [],
+            ...(d.group ? { group: d.group } : {}),
+          },
+        ]
       : [],
   );
   if (!filable.length) return null;

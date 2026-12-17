@@ -1,5 +1,6 @@
 import {
   ChatBubbleIcon,
+  ChevronRightIcon,
   Cross2Icon,
   DownloadIcon,
   FileTextIcon,
@@ -39,7 +40,7 @@ import { AppBar } from '../components/AppBar.js';
 import { CopyAccessLinkButton } from '../components/CopyAccessLinkButton.js';
 import { Copyable } from '../components/Copyable.js';
 import { DeviceSyncPanel } from '../components/DeviceSyncPanel.js';
-import { DocTagsEditor } from '../components/DocTagsEditor.js';
+import { DocFilingEditor } from '../components/DocFilingEditor.js';
 import { FlipGroup } from '../components/FlipGroup.js';
 import { FormatBadge } from '../components/FormatBadge.js';
 import {
@@ -50,6 +51,7 @@ import {
 import { OpenByLink } from '../components/OpenByLink.js';
 import { PasswordDisclosureCard } from '../components/PasswordDisclosureCard.js';
 import { ProjectMenu } from '../components/ProjectMenu.js';
+import { TagColorsProvider, useTagColor } from '../components/TagColors.js';
 import {
   ApiError,
   coverProxyUrl,
@@ -64,11 +66,15 @@ import {
   type DocFilter,
   type DocLayout,
   filterGroups,
+  foldKey,
   isFiltering,
   loadDocLayout,
+  loadFoldedGroups,
   saveDocLayout,
+  saveFoldedGroups,
   searchText,
   searchWords,
+  sectionByGroup,
   sectionByProject,
   tagKey,
 } from '../lib/doc-filter.js';
@@ -87,6 +93,7 @@ import {
   pullKeyring,
   type RingView,
   scopeIdentityTo,
+  setDocGroup,
   setDocTags,
   setRingView,
   takeKeyringDropped,
@@ -98,6 +105,7 @@ import {
 } from '../lib/new-document-draft.js';
 import { closeTab } from '../lib/open-tabs.js';
 import {
+  allGroups,
   allTags,
   groupRecentDocs,
   loadRecentDocs,
@@ -106,6 +114,7 @@ import {
   type RecentGroup,
   recordVisit,
   removeFromRecent,
+  uniqueNames,
 } from '../lib/recent-docs.js';
 import { appRoleColor } from '../styles/theme.js';
 
@@ -177,6 +186,10 @@ export function HomePage() {
   /** Tag keys every listed document must carry. */
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [layout, setLayout] = useState<DocLayout>(() => loadDocLayout());
+  const [folded, setFolded] = useState<Set<string>>(() => loadFoldedGroups());
+  // While searching, every group opens so nothing found stays hidden; what
+  // is folded then is folded for that search only.
+  const [foldedWhileFiltering, setFoldedWhileFiltering] = useState<Set<string>>(() => new Set());
 
   function refreshRecent() {
     setRecent(loadRecentDocs());
@@ -353,12 +366,45 @@ export function HomePage() {
   );
 
   const projectsOf = (doc: RecentDoc) => rings.filter((ring) => doc.rings?.includes(ring.id));
-  const knownTags = allTags(recent);
+  const knownTags = useMemo(() => allTags(recent), [recent]);
+  // Groups live in a project, so a document is offered its own projects'
+  // (or, in none, those of the other documents in none).
+  const groupsByProject = useMemo(() => {
+    const byProject = new Map<string, RecentDoc[]>();
+    for (const doc of recent) {
+      for (const id of doc.rings?.length ? doc.rings : ['']) {
+        byProject.set(id, [...(byProject.get(id) ?? []), doc]);
+      }
+    }
+    return new Map([...byProject].map(([id, docs]) => [id, allGroups(docs)]));
+  }, [recent]);
+  const groupsFor = (doc: RecentDoc) =>
+    uniqueNames(
+      (doc.rings?.length ? doc.rings : ['']).flatMap((id) => groupsByProject.get(id) ?? []),
+    );
   const knownTagKeys = new Set(knownTags.map(tagKey));
   // A tag nobody carries any more has no chip to let go of it by.
   const activeTags = tagFilter.filter((key) => knownTagKeys.has(key));
   const filter: DocFilter = { words: searchWords(query), tags: activeTags };
   const filtering = isFiltering(filter);
+  useEffect(() => {
+    if (filtering) setFoldedWhileFiltering(new Set());
+  }, [filtering]);
+
+  function toggleFold(key: string) {
+    const flip = (current: Set<string>) => {
+      const next = new Set(current);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    };
+    if (filtering) {
+      setFoldedWhileFiltering(flip);
+      return;
+    }
+    const next = flip(folded);
+    setFolded(next);
+    saveFoldedGroups(next);
+  }
   const shownTagKeys = new Set(allTags(shown).map(tagKey));
   // The project's own tags, and any chosen in another project so they can be let go of.
   const filterTags = knownTags.filter(
@@ -530,15 +576,25 @@ export function HomePage() {
             className="recent-card-action"
           />
         )}
-        <DocTagsEditor
+        <DocFilingEditor
           doc={r}
           knownTags={knownTags}
+          knownGroups={groupsFor(r)}
           synced={projects.length > 0}
-          onChange={(tags) => {
+          onTagsChange={(tags) => {
             void setDocTags(r.uid, tags)
               .catch((err) => {
                 reportError('Home.setDocTags', err, { uid: r.uid });
                 setProjectError(apiErrorMessage(err, 'Could not save the tags'));
+              })
+              .finally(refreshRecent);
+            refreshRecent();
+          }}
+          onGroupChange={(group) => {
+            void setDocGroup(r.uid, group)
+              .catch((err) => {
+                reportError('Home.setDocGroup', err, { uid: r.uid });
+                setProjectError(apiErrorMessage(err, 'Could not save the group'));
               })
               .finally(refreshRecent);
             refreshRecent();
@@ -594,7 +650,7 @@ export function HomePage() {
   // A card in two projects' sections is two items; the first keeps the plain
   // key, so it is the one that slides when the view narrows to one project.
   const placed = new Set<string>();
-  function renderGroups(list: readonly RecentGroup[], section: string | null) {
+  function renderItems(list: readonly RecentGroup[], section: string | null) {
     const items = list.map((group) => {
       const uid = group.doc.uid;
       const flipKey = placed.has(uid) ? `doc:${uid}@${section}` : `doc:${uid}`;
@@ -607,6 +663,47 @@ export function HomePage() {
       <Grid columns={{ initial: '1', xs: '2', md: '3' }} gap="3">
         {items}
       </Grid>
+    );
+  }
+
+  /** The cards of one list, by group when any of them has one; each group folds away. */
+  function renderGroups(list: readonly RecentGroup[], section: string | null) {
+    const byGroup = sectionByGroup(list);
+    if (!byGroup) return renderItems(list, section);
+    const listId = section ?? shownView;
+    const foldedNow = filtering ? foldedWhileFiltering : folded;
+    return (
+      <Flex direction="column" gap="3">
+        {byGroup.map(({ group, key, groups: inGroup }) => {
+          const fold = foldKey(listId, key);
+          const open = !foldedNow.has(fold);
+          const contentId = `doc-group-${fold.replace(/[^\w-]/g, '-')}`;
+          return (
+            <div key={key} className="doc-group" data-flip-key={`group:${fold}`}>
+              <button
+                type="button"
+                className="doc-group-head"
+                aria-expanded={open}
+                {...(open ? { 'aria-controls': contentId } : {})}
+                onClick={() => toggleFold(fold)}
+              >
+                <ChevronRightIcon className="doc-group-chevron" aria-hidden />
+                <Text size="2" weight="medium" className={group ? undefined : 'doc-group-none'}>
+                  {group ?? 'No group'}
+                </Text>
+                <Text size="1" color="gray">
+                  {inGroup.length}
+                </Text>
+              </button>
+              {open && (
+                <div id={contentId} className="doc-group-body">
+                  {renderItems(inGroup, section)}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </Flex>
     );
   }
 
@@ -689,11 +786,13 @@ export function HomePage() {
           )}
         </Flex>
 
-        <FlipGroup>
-          {hasDocs
-            ? [switcher, toolbar, projectErrorCallout, docList, docTools]
-            : [docTools, docList]}
-        </FlipGroup>
+        <TagColorsProvider tags={knownTags}>
+          <FlipGroup>
+            {hasDocs
+              ? [switcher, toolbar, projectErrorCallout, docList, docTools]
+              : [docTools, docList]}
+          </FlipGroup>
+        </TagColorsProvider>
       </Container>
     </section>
   );
@@ -1084,8 +1183,9 @@ function TagButton({
   flipKey: string;
   onClick: () => void;
 }) {
+  const tagColor = useTagColor();
   return (
-    <Badge asChild size="1" variant={active ? 'solid' : 'surface'} radius="full">
+    <Badge asChild size="1" color={tagColor(tag)} variant={active ? 'solid' : 'soft'}>
       <button
         type="button"
         data-flip-key={flipKey}
