@@ -1464,12 +1464,21 @@ export interface KeyringDocEntry {
   updated_at: number;
   added_at: number;
   cover: DocumentCover | null;
+  /** The person's tags for it in this ring. Absent from older servers. */
+  tags?: string[];
+  /** The one group it is filed under in this ring. Absent from older servers. */
+  group?: string | null;
+  /** Plain text of the summary and about regions. Absent from older servers. */
+  summary?: string | null;
+  about?: string | null;
 }
 
 export interface KeyringSeed {
   doc_uid: string;
   invite_token: string;
   title?: string;
+  tags?: string[];
+  group?: string;
 }
 
 /** Mint a keyring, seeded with the credentials this browser already holds. */
@@ -1527,12 +1536,25 @@ export function rotateKeyring(
 export function putKeyringDoc(
   token: string,
   uid: string,
-  payload: { invite_token: string; title?: string },
+  payload: { invite_token: string; title?: string; tags?: string[]; group?: string | null },
 ): Promise<{ ok: true }> {
   return request(`/api/keyrings/self/docs/${encodeURIComponent(uid)}`, {
     method: 'PUT',
     headers: { [KEYRING_HEADER]: token },
     body: JSON.stringify(payload),
+  });
+}
+
+/** Set a document's tags or group in one ring; what is left out stays. */
+export function patchKeyringDoc(
+  token: string,
+  uid: string,
+  change: { tags?: readonly string[]; group?: string | null },
+): Promise<{ tags: string[]; group: string | null }> {
+  return request(`/api/keyrings/self/docs/${encodeURIComponent(uid)}`, {
+    method: 'PATCH',
+    headers: { [KEYRING_HEADER]: token },
+    body: JSON.stringify(change),
   });
 }
 

@@ -1346,6 +1346,7 @@ async function purgeDocument(deps: AppDeps, doc: DocumentRow): Promise<void> {
   // already drop rows whose document is gone, so this is about not
   // leaving dead credentials in the store, not about correctness.
   db.prepare('DELETE FROM keyring_docs WHERE doc_uid = ?').run(doc.uid);
+  db.prepare('DELETE FROM doc_meta_text WHERE doc_uid = ?').run(doc.uid);
   db.prepare('DELETE FROM asset_upload_tickets WHERE doc_uid = ?').run(doc.uid);
   db.prepare('DELETE FROM source_upload_tickets WHERE doc_uid = ?').run(doc.uid);
   db.prepare('DELETE FROM documents WHERE uid = ?').run(doc.uid);

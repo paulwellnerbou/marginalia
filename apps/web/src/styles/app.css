@@ -3442,6 +3442,8 @@ button.primary:disabled {
 .landing-recent {
   background: var(--gray-a2);
   border-top: 1px solid var(--gray-a4);
+  /* A tile sliding into a full-width list row passes the edge for a moment. */
+  overflow-x: clip;
 }
 
 /* Documents between the hero and the feature strip. The band needs to read as
@@ -3609,6 +3611,259 @@ button.primary:disabled {
 .recent-card-companion:focus-visible {
   color: var(--accent-11);
   text-decoration: underline;
+}
+
+/* FlipGroup: what leaves fades out in a layer of its own, out of the way
+   of the pointer. Isolated, so the layer underneath stays above whatever
+   is behind the group and below everything in it. */
+.flip-group {
+  position: relative;
+  isolation: isolate;
+}
+.flip-ghosts {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.flip-ghosts--under {
+  z-index: -1;
+}
+.flip-ghosts--over {
+  z-index: 3;
+}
+/* A list row that left draws the whole of its frame. */
+.flip-ghosts .doc-row.recent-card {
+  list-style: none;
+  border: 1px solid var(--gray-a5);
+  border-radius: 0;
+}
+
+/* Home page: search, layout switch and tag filter above the documents. */
+.doc-toolbar .doc-search {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .doc-search-clear {
+    animation: doc-search-clear-in 160ms ease-out;
+  }
+}
+@keyframes doc-search-clear-in {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+}
+/* The icons say it on a phone; the words come back with the room. */
+@media (max-width: 519px) {
+  .doc-layout-label {
+    display: none;
+  }
+}
+
+/* Tags filter the list, so on a card or row they lift above its link
+   overlay like the action buttons. */
+.doc-tag {
+  position: relative;
+  z-index: 2;
+  cursor: pointer;
+  font-family: inherit;
+  border: none;
+}
+.doc-tag-chip {
+  gap: 0.25rem;
+  padding-right: 0.2rem;
+}
+.doc-tag-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1rem;
+  height: 1rem;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.doc-tag-remove:hover,
+.doc-tag-remove:focus-visible {
+  background: var(--accent-a5);
+}
+/* Coloured inline in the tag's own colour. */
+.doc-tag-suggestion {
+  font: inherit;
+  font-size: var(--font-size-1);
+  padding: 0.05rem 0.45rem;
+  border: 1px dashed;
+  border-radius: var(--radius-2);
+  background: transparent;
+  cursor: pointer;
+}
+.doc-tag-suggestion:hover,
+.doc-tag-suggestion:focus-visible {
+  background: var(--gray-a3);
+}
+
+/* List layout: one row per card, sharing the card's link overlay and
+   lifted actions. The list holds the columns and every row takes them
+   (subgrid), so badges, dates and buttons line up from row to row. */
+.doc-list {
+  --doc-row-line: 1.5rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  column-gap: 1rem;
+}
+/* Each row draws its own share of the list's frame and background, so the
+   frame's edges travel with the rows as they come, go and slide. */
+.doc-row.recent-card {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: subgrid;
+  align-items: start;
+  padding: 0.6rem 0.75rem;
+  background: var(--color-panel-solid);
+  border: 1px solid var(--gray-a5);
+  border-radius: 0;
+  transition: background-color 120ms ease;
+}
+.doc-row:not(:last-child) {
+  border-bottom-width: 0;
+}
+.doc-row + .doc-row {
+  border-top-color: var(--gray-a4);
+}
+.doc-row:first-child {
+  border-top-left-radius: var(--radius-3);
+  border-top-right-radius: var(--radius-3);
+}
+.doc-row:last-child {
+  border-bottom-left-radius: var(--radius-3);
+  border-bottom-right-radius: var(--radius-3);
+}
+.doc-row.recent-card:hover {
+  transform: none;
+  box-shadow: none;
+  border-color: var(--gray-a5);
+  background: var(--gray-2);
+}
+.doc-row + .doc-row:hover {
+  border-top-color: var(--gray-a4);
+}
+.doc-row-main {
+  min-width: 0;
+}
+.doc-row-title {
+  line-height: var(--doc-row-line);
+  overflow-wrap: anywhere;
+}
+/* Every cell beside the title sits on the title's first line. */
+.doc-row-badges,
+.doc-row-date,
+.doc-row-actions {
+  min-height: var(--doc-row-line);
+  display: flex;
+  align-items: center;
+}
+.doc-row-date {
+  justify-content: flex-end;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.doc-row .doc-tags,
+.doc-row .recent-card-companions {
+  margin-top: 0.3rem;
+}
+/* A row that left has no list to take its columns from. */
+.flip-ghosts .doc-row.recent-card {
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  column-gap: 1rem;
+}
+/* A phone has room for the title and the buttons side by side; the
+   badges go underneath and the date is left out. */
+@media (max-width: 519px) {
+  .doc-list {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .doc-row.recent-card,
+  .flip-ghosts .doc-row.recent-card {
+    grid-template-areas:
+      "main actions"
+      "badges badges";
+  }
+  .doc-row-main {
+    grid-area: main;
+  }
+  .doc-row-actions {
+    grid-area: actions;
+  }
+  .doc-row-badges {
+    grid-area: badges;
+    margin-top: 0.3rem;
+  }
+  .doc-row-date {
+    display: none;
+  }
+}
+
+/* A group inside the list: a header that folds its documents away. */
+.doc-group-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  margin: 0 0 0.5rem;
+  padding: 0.3rem 0.4rem;
+  border: none;
+  border-radius: var(--radius-2);
+  background: transparent;
+  color: var(--gray-12);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.doc-group-head:hover {
+  background: var(--gray-a3);
+}
+.doc-group-head:focus-visible {
+  outline: 2px solid var(--accent-8);
+  outline-offset: 1px;
+}
+.doc-group-head[aria-expanded="false"] {
+  margin-bottom: 0;
+}
+.doc-group-chevron {
+  flex-shrink: 0;
+  color: var(--gray-10);
+  transition: transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.doc-group-head[aria-expanded="true"] .doc-group-chevron {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .doc-group-chevron {
+    transition: none;
+  }
+}
+.doc-group-none {
+  color: var(--gray-11);
+  font-style: italic;
+}
+.doc-group-suggestion {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--gray-11);
+  border-color: var(--gray-a7);
+}
+
+.doc-section-head {
+  border-bottom: 1px solid var(--gray-a4);
+  padding-bottom: 0.35rem;
 }
 
 /* ============================================================

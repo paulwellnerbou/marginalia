@@ -179,6 +179,31 @@ token becomes the first entry).
   registers it as `marginalia-<project>`, so a second client's agent is
   added beside the first rather than replacing it.
 
+### Groups, tags and search
+
+Inside a project, a document can be filed under one **group** and carry
+any number of **tags**. Both are kept on the ring's entry for it
+(`keyring_docs.group_name`, `keyring_docs.tags`), so they reach every
+device in the project; a document in no ring keeps them in the browser.
+
+- **Written everywhere, read generously.** A change is written to every
+  ring holding the document. Rings can still disagree, after a failed
+  write or a document filed by an older client, so a pull joins the
+  tags of every ring that answered, and a ring naming a group beats one
+  naming none. Nothing a ring holds is dropped on a guess.
+- **A visit never carries them.** The `PUT` every visit makes leaves
+  tags and group alone unless it names them, and the client names them
+  only when the document joins a ring. A device that has not pulled for
+  a while would otherwise undo what another device changed.
+- **Search runs in the browser**, over title, group, tags, project and
+  the document's summary and about regions. Those regions live in the
+  source, so the ring listing carries them as plain text, cached in
+  `doc_meta_text` against the source file's mtime and size: a pull
+  reads a source only once it has changed.
+
+Which groups are folded, the sort order and tiles or list are this
+device's choices and stay in `localStorage`.
+
 ### How a ring ends
 
 Three doors, and they are not the same door:

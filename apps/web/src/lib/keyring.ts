@@ -28,6 +28,7 @@ import {
   fetchKeyring,
   type KeyringSeed,
   type KeyringWire,
+  patchKeyringDoc,
   putKeyringDoc,
   redeemKeyringPairing,
   renameKeyring,
@@ -54,7 +55,10 @@ import {
   loadRecentDocs,
   mergeKeyringDocs,
   type RecentDoc,
+  setRecentDocGroup,
+  setRecentDocTags,
   setRingMembership,
+  unionTags,
 } from './recent-docs.js';
 
 export interface Keyring {
@@ -89,6 +93,8 @@ const MISSES_KEY = 'marginalia.keyring.misses';
 /** A miss is believed this long; a document can join a ring meanwhile. */
 const MISS_TTL_MS = 10 * 60 * 1000;
 let pullRequestGeneration = 0;
+/** The latest tag or group write per document, for the next one to wait on. */
+const filingWrites = new Map<string, Promise<void>>();
 /** The ring whose name is in use, for a rename to reach. */
 let scopedRingId: string | null = null;
 /** What the page last scoped to (a document, or null for the home page), to re-scope when rings change. */
@@ -314,7 +320,15 @@ export async function connectKeyring(label: string | null = null): Promise<Keyri
     ? []
     : loadRecentDocs().flatMap((doc) =>
         doc.invite_token
-          ? [{ doc_uid: doc.uid, invite_token: doc.invite_token, title: doc.title }]
+          ? [
+              {
+                doc_uid: doc.uid,
+                invite_token: doc.invite_token,
+                title: doc.title,
+                ...(doc.tags?.length ? { tags: doc.tags } : {}),
+                ...(doc.group ? { group: doc.group } : {}),
+              },
+            ]
           : [],
       );
   const wire = await createKeyringRequest(
@@ -469,6 +483,7 @@ export async function pullKeyring(): Promise<KeyringPull> {
 
   const pull: KeyringPull = { docs: null, dropped: [], idleTtlMs: null, complete: true };
   const present = new Set<string>();
+  const { tagsOf, groupOf } = filingAcrossRings(results);
   for (const { ring, wire, err } of results) {
     const current = findKeyring(ring.id);
     if (!current || current.token !== ring.token) {
@@ -478,7 +493,11 @@ export async function pullKeyring(): Promise<KeyringPull> {
     if (wire) {
       adoptRing(current, wire);
       for (const entry of wire.docs) present.add(entry.doc_uid);
-      pull.docs = mergeKeyringDocs(wire.docs, current.id, { acknowledgeRemovals: false });
+      pull.docs = mergeKeyringDocs(wire.docs, current.id, {
+        acknowledgeRemovals: false,
+        tagsOf,
+        groupOf,
+      });
       pull.idleTtlMs = wire.idle_ttl_ms ?? pull.idleTtlMs;
     } else if (isNotFound(err)) {
       // Drop a dead token rather than retrying it on every page load.
@@ -494,6 +513,46 @@ export async function pullKeyring(): Promise<KeyringPull> {
     localStorage.setItem(DROPPED_KEY, JSON.stringify([...readDropped(), ...pull.dropped]));
   }
   return pull;
+}
+
+/**
+ * Each document's tags in every ring that answered, joined, and the first
+ * group any of them names. Every change is written to all rings holding a
+ * document, so they differ only when a write failed or an older client
+ * filed it; then nothing a ring holds is lost. A document also in a ring
+ * that did not answer keeps what this browser knew too.
+ */
+function filingAcrossRings(results: ReadonlyArray<{ ring: Keyring; wire: KeyringWire | null }>): {
+  tagsOf: (uid: string) => string[] | undefined;
+  groupOf: (uid: string) => string | null | undefined;
+} {
+  const answered = new Set(results.flatMap(({ ring, wire }) => (wire ? [ring.id] : [])));
+  const tagsByUid = new Map<string, string[]>();
+  const groupByUid = new Map<string, string | null>();
+  for (const { wire } of results) {
+    for (const entry of wire?.docs ?? []) {
+      if (entry.tags !== undefined) {
+        tagsByUid.set(entry.doc_uid, unionTags(tagsByUid.get(entry.doc_uid) ?? [], entry.tags));
+      }
+      if (entry.group !== undefined && !groupByUid.get(entry.doc_uid)) {
+        groupByUid.set(entry.doc_uid, entry.group);
+      }
+    }
+  }
+  const local = new Map(loadRecentDocs().map((doc) => [doc.uid, doc]));
+  const unheard = (uid: string) => !!local.get(uid)?.rings?.some((id) => !answered.has(id));
+  return {
+    tagsOf: (uid) => {
+      const tags = tagsByUid.get(uid);
+      if (!tags) return undefined;
+      return unheard(uid) ? unionTags(tags, local.get(uid)?.tags ?? []) : tags;
+    },
+    groupOf: (uid) => {
+      if (!groupByUid.has(uid)) return undefined;
+      const group = groupByUid.get(uid) ?? null;
+      return group ?? (unheard(uid) ? (local.get(uid)?.group ?? null) : null);
+    },
+  };
 }
 
 /** Rings a pull found gone since the home page last asked, by label. */
@@ -599,16 +658,25 @@ export function pushDoc(
   title?: string,
   opts: { into?: readonly Keyring[] } = {},
 ): void {
-  const holding = keyringsOf(uid);
+  const docs = loadRecentDocs();
+  const holding = keyringsOf(uid, docs);
+  const known = docs.find((doc) => doc.uid === uid);
+  const tags = known?.tags ?? [];
+  const group = known?.group;
   const filing = filingKeyring();
   const targets = opts.into ?? (holding.length ? holding : filing ? [filing] : []);
   // A pull on the wire predates the PUT and would take a new ring's membership away.
   if (targets.some((ring) => !holding.some((h) => h.id === ring.id))) pullRequestGeneration++;
   for (const ring of targets) {
+    const joining = !holding.some((h) => h.id === ring.id);
     setRingMembership([uid], ring.id, true);
     void putKeyringDoc(ring.token, uid, {
       invite_token: inviteToken,
       ...(title ? { title } : {}),
+      // Only into a ring that lacks it: a ring holding it may know newer
+      // tags and group than this device.
+      ...(joining && tags.length ? { tags } : {}),
+      ...(joining && group ? { group } : {}),
     }).catch((err) => {
       if (isNotFound(err)) return;
       // Full, most likely: the ring does not hold it after all.
@@ -636,6 +704,8 @@ export interface FilableDoc {
   uid: string;
   invite_token: string;
   title?: string;
+  tags?: readonly string[];
+  group?: string;
 }
 
 /** Put documents in a ring by hand. Throws, unlike `pushDoc`. */
@@ -648,9 +718,53 @@ export async function addDocsToKeyring(docs: readonly FilableDoc[], ringId: stri
     await putKeyringDoc(ring.token, doc.uid, {
       invite_token: doc.invite_token,
       ...(doc.title ? { title: doc.title } : {}),
+      ...(doc.tags?.length ? { tags: [...doc.tags] } : {}),
+      ...(doc.group ? { group: doc.group } : {}),
     });
     setRingMembership([doc.uid], ring.id, true);
   }
+}
+
+/**
+ * Set a document's tags here and in every ring holding it, so each device
+ * pulls the same list. Throws, since someone typed them.
+ */
+export function setDocTags(uid: string, tags: readonly string[]): Promise<void> {
+  setRecentDocTags(uid, tags);
+  return writeFiling(uid, { tags });
+}
+
+/** Put a document in a group, or in none, here and in every ring holding it. Throws. */
+export function setDocGroup(uid: string, group: string | null): Promise<void> {
+  setRecentDocGroup(uid, group);
+  return writeFiling(uid, { group });
+}
+
+function writeFiling(
+  uid: string,
+  change: { tags?: readonly string[]; group?: string | null },
+): Promise<void> {
+  // A pull already on the wire predates this and would undo it.
+  pullRequestGeneration++;
+  // One document's writes go out in order, so a quick second edit cannot
+  // be overtaken by the first.
+  const write = (filingWrites.get(uid) ?? Promise.resolve()).then(async () => {
+    const failures: unknown[] = [];
+    for (const ring of keyringsOf(uid)) {
+      try {
+        await patchKeyringDoc(ring.token, uid, change);
+      } catch (err) {
+        if (!isNotFound(err)) failures.push(err);
+      }
+    }
+    if (failures.length) throw failures[0];
+  });
+  const settled = write.catch(() => {});
+  filingWrites.set(uid, settled);
+  void settled.then(() => {
+    if (filingWrites.get(uid) === settled) filingWrites.delete(uid);
+  });
+  return write;
 }
 
 /** Take documents out of one ring. They stay on this device, and in any other ring. */

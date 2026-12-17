@@ -1,13 +1,17 @@
 import {
   ChatBubbleIcon,
+  ChevronRightIcon,
   Cross2Icon,
   DownloadIcon,
   FileTextIcon,
+  ListBulletIcon,
   LockClosedIcon,
   MagicWandIcon,
+  MagnifyingGlassIcon,
   PaperPlaneIcon,
   PlusIcon,
   UploadIcon,
+  ViewGridIcon,
 } from '@radix-ui/react-icons';
 import {
   Badge,
@@ -23,17 +27,22 @@ import {
   Grid,
   Heading,
   IconButton,
+  SegmentedControl,
+  Select,
   Separator,
   Text,
+  TextField,
   Tooltip,
 } from '@radix-ui/themes';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Link, useNavigate } from 'react-router-dom';
 import { AppBar } from '../components/AppBar.js';
 import { CopyAccessLinkButton } from '../components/CopyAccessLinkButton.js';
 import { Copyable } from '../components/Copyable.js';
 import { DeviceSyncPanel } from '../components/DeviceSyncPanel.js';
+import { DocFilingEditor } from '../components/DocFilingEditor.js';
+import { FlipGroup } from '../components/FlipGroup.js';
 import { FormatBadge } from '../components/FormatBadge.js';
 import {
   DISPLAY_NAME_REQUIRED,
@@ -43,6 +52,7 @@ import {
 import { OpenByLink } from '../components/OpenByLink.js';
 import { PasswordDisclosureCard } from '../components/PasswordDisclosureCard.js';
 import { ProjectMenu } from '../components/ProjectMenu.js';
+import { TagColorsProvider, useTagColor } from '../components/TagColors.js';
 import {
   ApiError,
   coverProxyUrl,
@@ -52,6 +62,28 @@ import {
   isDocumentFormat,
   uploadDocument,
 } from '../lib/api.js';
+import { apiErrorMessage } from '../lib/apiErrorMessage.js';
+import {
+  cardDate,
+  type DocFilter,
+  type DocLayout,
+  type DocSort,
+  filterGroups,
+  foldKey,
+  isFiltering,
+  loadDocLayout,
+  loadDocSort,
+  loadFoldedGroups,
+  saveDocLayout,
+  saveDocSort,
+  saveFoldedGroups,
+  searchText,
+  searchWords,
+  sectionByGroup,
+  sectionByProject,
+  sortCards,
+  tagKey,
+} from '../lib/doc-filter.js';
 import { formatTimestampLong } from '../lib/format-time.js';
 import { saveInviteToken } from '../lib/invite.js';
 import {
@@ -67,6 +99,8 @@ import {
   pullKeyring,
   type RingView,
   scopeIdentityTo,
+  setDocGroup,
+  setDocTags,
   setRingView,
   takeKeyringDropped,
 } from '../lib/keyring.js';
@@ -77,12 +111,16 @@ import {
 } from '../lib/new-document-draft.js';
 import { closeTab } from '../lib/open-tabs.js';
 import {
+  allGroups,
+  allTags,
   groupRecentDocs,
   loadRecentDocs,
   openUrlFor,
   type RecentDoc,
+  type RecentGroup,
   recordVisit,
   removeFromRecent,
+  uniqueNames,
 } from '../lib/recent-docs.js';
 import { appRoleColor } from '../styles/theme.js';
 
@@ -150,6 +188,17 @@ export function HomePage() {
   const [rings, setRings] = useState<Keyring[]>(() => listKeyrings());
   const [view, setView] = useState<RingView>(() => getRingView());
   const [projectError, setProjectError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  /** Tag keys every listed document must carry. */
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
+  const [layout, setLayout] = useState<DocLayout>(() => loadDocLayout());
+  const [sort, setSort] = useState<DocSort>(() => loadDocSort());
+  const [folded, setFolded] = useState<Set<string>>(() => loadFoldedGroups());
+  // While searching, every group opens so nothing found stays hidden; what
+  // is folded then is folded for that search only, and let go when it ends.
+  // Let go then rather than when the next search starts, which would show
+  // the old folds for a frame and animate them open.
+  const [foldedWhileFiltering, setFoldedWhileFiltering] = useState<Set<string>>(() => new Set());
 
   function refreshRecent() {
     setRecent(loadRecentDocs());
@@ -209,6 +258,18 @@ export function HomePage() {
     setUploadOpen(nextOpen);
     if (!nextOpen) setUploadDraft(null);
   }
+
+  // Folded once per change of the list, not on every keystroke.
+  const searchTexts = useMemo(
+    () =>
+      new Map(
+        recent.map((doc) => [
+          doc.uid,
+          searchText(doc, rings.filter((ring) => doc.rings?.includes(ring.id)).map(keyringLabel)),
+        ]),
+      ),
+    [recent, rings],
+  );
 
   const hasDocs = recent.length > 0;
   const several = rings.length > 1;
@@ -292,7 +353,7 @@ export function HomePage() {
   // list, and step aside for the cards once there is a list to read.
   const docTools = (
     <Fragment key="tools">
-      <Box mb="4">
+      <Box mb="4" data-flip-key="device-sync">
         <DeviceSyncPanel
           dropped={keyringDropped}
           onDismissDropped={() => setKeyringDropped([])}
@@ -307,11 +368,87 @@ export function HomePage() {
         />
       </Box>
 
-      <Box mb={hasDocs ? '0' : '5'} className="open-by-link">
+      <Box mb={hasDocs ? '0' : '5'} className="open-by-link" data-flip-key="open-by-link">
         <OpenByLink />
       </Box>
     </Fragment>
   );
+
+  const projectsOf = (doc: RecentDoc) => rings.filter((ring) => doc.rings?.includes(ring.id));
+  const knownTags = useMemo(() => allTags(recent), [recent]);
+  // Groups live in a project, so a document is offered its own projects'
+  // (or, in none, those of the other documents in none).
+  const groupsByProject = useMemo(() => {
+    const byProject = new Map<string, RecentDoc[]>();
+    for (const doc of recent) {
+      for (const id of doc.rings?.length ? doc.rings : ['']) {
+        const docs = byProject.get(id);
+        if (docs) docs.push(doc);
+        else byProject.set(id, [doc]);
+      }
+    }
+    return new Map([...byProject].map(([id, docs]) => [id, allGroups(docs)]));
+  }, [recent]);
+  const groupsFor = (doc: RecentDoc) =>
+    uniqueNames(
+      (doc.rings?.length ? doc.rings : ['']).flatMap((id) => groupsByProject.get(id) ?? []),
+    );
+  const knownTagKeys = new Set(knownTags.map(tagKey));
+  // A tag nobody carries any more has no chip to let go of it by.
+  const activeTags = tagFilter.filter((key) => knownTagKeys.has(key));
+  const filter: DocFilter = { words: searchWords(query), tags: activeTags };
+  const filtering = isFiltering(filter);
+  useEffect(() => {
+    if (!filtering) setFoldedWhileFiltering(new Set());
+  }, [filtering]);
+
+  function toggleFold(key: string) {
+    const flip = (current: Set<string>) => {
+      const next = new Set(current);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    };
+    if (filtering) {
+      setFoldedWhileFiltering(flip);
+      return;
+    }
+    const next = flip(folded);
+    setFolded(next);
+    saveFoldedGroups(next);
+  }
+  const shownTagKeys = new Set(allTags(shown).map(tagKey));
+  // The project's own tags, and any chosen in another project so they can be let go of.
+  const filterTags = knownTags.filter(
+    (tag) => shownTagKeys.has(tagKey(tag)) || activeTags.includes(tagKey(tag)),
+  );
+  const groups = sortCards(
+    filterGroups(groupRecentDocs(shown), filter, (doc) => searchTexts.get(doc.uid) ?? ''),
+    sort,
+  );
+  // Every project at once is read project by project.
+  const sectioned = several && shownView === 'all';
+
+  function toggleTag(tag: string) {
+    const key = tagKey(tag);
+    setTagFilter(
+      activeTags.includes(key) ? activeTags.filter((k) => k !== key) : [...activeTags, key],
+    );
+  }
+
+  function clearFilter() {
+    setQuery('');
+    setTagFilter([]);
+  }
+
+  function chooseLayout(next: DocLayout) {
+    setLayout(next);
+    saveDocLayout(next);
+  }
+
+  function chooseSort(next: DocSort) {
+    setSort(next);
+    saveDocSort(next);
+  }
 
   const switcher = several && hasDocs && (
     <Flex key="switcher" gap="2" wrap="wrap" mb="3" role="group" aria-label="Show documents of">
@@ -336,8 +473,113 @@ export function HomePage() {
     </Flex>
   );
 
+  const toolbar = hasDocs && (
+    <Fragment key="toolbar">
+      <Flex gap="2" align="center" wrap="wrap" mb="3" className="doc-toolbar">
+        <TextField.Root
+          className="doc-search"
+          type="search"
+          placeholder="Search titles, tags, projects, summaries…"
+          aria-label="Search documents"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && query) {
+              e.preventDefault();
+              setQuery('');
+            }
+          }}
+        >
+          <TextField.Slot>
+            <MagnifyingGlassIcon />
+          </TextField.Slot>
+          {query && (
+            <TextField.Slot className="doc-search-clear">
+              <IconButton
+                size="1"
+                variant="ghost"
+                color="gray"
+                aria-label="Clear search"
+                onClick={() => setQuery('')}
+              >
+                <Cross2Icon />
+              </IconButton>
+            </TextField.Slot>
+          )}
+        </TextField.Root>
+        <Select.Root
+          value={sort}
+          onValueChange={(next) =>
+            chooseSort(next === 'changed' || next === 'name' ? next : 'opened')
+          }
+        >
+          <Select.Trigger variant="surface" aria-label="Sort documents by" className="doc-sort" />
+          <Select.Content position="popper" align="end">
+            <Select.Item value="opened">Last opened</Select.Item>
+            <Select.Item value="changed">Last changed</Select.Item>
+            <Select.Item value="name">Name</Select.Item>
+          </Select.Content>
+        </Select.Root>
+        <SegmentedControl.Root
+          value={layout}
+          onValueChange={(next) => chooseLayout(next === 'list' ? 'list' : 'tiles')}
+          aria-label="Show documents as"
+          className="doc-layout-switch"
+        >
+          <SegmentedControl.Item value="tiles" aria-label="Tiles">
+            <Flex align="center" gap="1">
+              <ViewGridIcon aria-hidden />
+              <span className="doc-layout-label">Tiles</span>
+            </Flex>
+          </SegmentedControl.Item>
+          <SegmentedControl.Item value="list" aria-label="List">
+            <Flex align="center" gap="1">
+              <ListBulletIcon aria-hidden />
+              <span className="doc-layout-label">List</span>
+            </Flex>
+          </SegmentedControl.Item>
+        </SegmentedControl.Root>
+      </Flex>
+      {filterTags.length > 0 && (
+        <Flex
+          gap="1"
+          wrap="wrap"
+          align="center"
+          mb="3"
+          role="group"
+          aria-label="Filter by tag"
+          data-flip-key="tag-filter"
+        >
+          <Text size="1" color="gray" mr="1">
+            Tags
+          </Text>
+          {filterTags.map((tag) => (
+            <TagButton
+              key={tagKey(tag)}
+              tag={tag}
+              active={activeTags.includes(tagKey(tag))}
+              flipKey={`tag-filter|${tagKey(tag)}`}
+              onClick={() => toggleTag(tag)}
+            />
+          ))}
+          {activeTags.length > 0 && (
+            <Button
+              size="1"
+              variant="ghost"
+              color="gray"
+              data-flip-key="tag-filter|clear"
+              onClick={() => setTagFilter([])}
+            >
+              Clear
+            </Button>
+          )}
+        </Flex>
+      )}
+    </Fragment>
+  );
+
   const projectErrorCallout = projectError && (
-    <Callout.Root key="project-error" color="red" size="1" mb="3">
+    <Callout.Root key="project-error" color="red" size="1" mb="3" data-flip-key="project-error">
       <Callout.Text>{projectError}</Callout.Text>
       <Flex justify="end" mt="1">
         <Button size="1" variant="soft" color="gray" onClick={() => setProjectError(null)}>
@@ -347,49 +589,212 @@ export function HomePage() {
     </Callout.Root>
   );
 
-  const docList = !hasDocs ? (
-    <EmptyState key="list" onCreate={openFreshUploadDialog} />
-  ) : shown.length ? (
-    <Grid key="list" columns={{ initial: '1', xs: '2', md: '3' }} gap="3" mb="5">
-      {groupRecentDocs(shown).map(({ doc: r, companions }) => (
-        <RecentCard
-          key={r.uid}
+  /** `flipKey` tells the animation which item this is, unique across sections. */
+  function renderGroup({ doc: r, companions }: RecentGroup, flipKey: string) {
+    const projects = projectsOf(r);
+    const removeLabel =
+      several && r.rings?.length ? 'Remove here and from its projects' : 'Remove from recent';
+    const actions = (
+      <>
+        {r.invite_token && (
+          <CopyAccessLinkButton
+            uid={r.uid}
+            token={r.invite_token}
+            role={r.role}
+            className="recent-card-action"
+          />
+        )}
+        <DocFilingEditor
           doc={r}
-          companions={companions}
-          projects={
-            several && shownView === 'all' ? rings.filter((ring) => r.rings?.includes(ring.id)) : []
-          }
-          removeLabel={
-            several && r.rings?.length ? 'Remove here and from its projects' : 'Remove from recent'
-          }
-          projectMenu={
-            <ProjectMenu
-              docs={[r, ...companions]}
-              rings={rings}
-              view={shownView}
-              onChanged={refreshRecent}
-              onError={setProjectError}
-            />
-          }
-          onRemove={() => {
-            removeFromRecent(r.uid);
-            // A document dropped from the list can't stay in the tab
-            // strip: reopening it from there would only put it back.
-            closeTab(r.uid);
-            keyringRemoveDoc(r.uid);
+          knownTags={knownTags}
+          knownGroups={groupsFor(r)}
+          synced={projects.length > 0}
+          onTagsChange={(tags) => {
+            void setDocTags(r.uid, tags)
+              .catch((err) => {
+                reportError('Home.setDocTags', err, { uid: r.uid });
+                setProjectError(apiErrorMessage(err, 'Could not save the tags'));
+              })
+              .finally(refreshRecent);
+            refreshRecent();
+          }}
+          onGroupChange={(group) => {
+            void setDocGroup(r.uid, group)
+              .catch((err) => {
+                reportError('Home.setDocGroup', err, { uid: r.uid });
+                setProjectError(apiErrorMessage(err, 'Could not save the group'));
+              })
+              .finally(refreshRecent);
             refreshRecent();
           }}
         />
-      ))}
-    </Grid>
-  ) : (
-    <Card key="list" size="2" mb="5">
+        <ProjectMenu
+          docs={[r, ...companions]}
+          rings={rings}
+          view={shownView}
+          onChanged={refreshRecent}
+          onError={setProjectError}
+        />
+        <Tooltip content={removeLabel}>
+          <IconButton
+            variant="ghost"
+            size="1"
+            color="gray"
+            aria-label={removeLabel}
+            className="recent-card-action"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              removeFromRecent(r.uid);
+              // A document dropped from the list can't stay in the tab
+              // strip: reopening it from there would only put it back.
+              closeTab(r.uid);
+              keyringRemoveDoc(r.uid);
+              refreshRecent();
+            }}
+          >
+            <Cross2Icon />
+          </IconButton>
+        </Tooltip>
+      </>
+    );
+    const props = {
+      doc: r,
+      companions,
+      // Named on the card only where nothing else says which project it is in.
+      projects: several && shownView === 'all' && !sectioned ? projects : [],
+      actions,
+      tagFilter: activeTags,
+      date: {
+        kind: sort === 'changed' ? ('changed' as const) : ('opened' as const),
+        at: cardDate({ doc: r, companions }, sort),
+      },
+      onTagClick: toggleTag,
+      flipKey,
+    };
+    return layout === 'list' ? (
+      <RecentRow key={r.uid} {...props} />
+    ) : (
+      <RecentCard key={r.uid} {...props} />
+    );
+  }
+
+  // A card in two projects' sections is two items; the first keeps the plain
+  // key, so it is the one that slides when the view narrows to one project.
+  const placed = new Set<string>();
+  function renderItems(list: readonly RecentGroup[], section: string | null) {
+    const items = list.map((group) => {
+      const uid = group.doc.uid;
+      const flipKey = placed.has(uid) ? `doc:${uid}@${section}` : `doc:${uid}`;
+      placed.add(uid);
+      return renderGroup(group, flipKey);
+    });
+    return layout === 'list' ? (
+      <ul className="doc-list">{items}</ul>
+    ) : (
+      <Grid columns={{ initial: '1', xs: '2', md: '3' }} gap="3">
+        {items}
+      </Grid>
+    );
+  }
+
+  /** The cards of one list, by group when any of them has one; each group folds away. */
+  function renderGroups(list: readonly RecentGroup[], section: string | null) {
+    const byGroup = sectionByGroup(list);
+    if (!byGroup) return renderItems(list, section);
+    const listId = section ?? shownView;
+    const foldedNow = filtering ? foldedWhileFiltering : folded;
+    return (
+      <Flex direction="column" gap="3">
+        {byGroup.map(({ group, key, groups: inGroup }) => {
+          const fold = foldKey(listId, key);
+          const open = !foldedNow.has(fold);
+          const contentId = `doc-group-${fold.replace(/[^\w-]/g, '-')}`;
+          return (
+            <div key={key} className="doc-group" data-flip-key={`group:${fold}`}>
+              <button
+                type="button"
+                className="doc-group-head"
+                aria-expanded={open}
+                {...(open ? { 'aria-controls': contentId } : {})}
+                onClick={() => toggleFold(fold)}
+              >
+                <ChevronRightIcon className="doc-group-chevron" aria-hidden />
+                <Text size="2" weight="medium" className={group ? undefined : 'doc-group-none'}>
+                  {group ?? 'No group'}
+                </Text>
+                <Text size="1" color="gray">
+                  {inGroup.length}
+                </Text>
+              </button>
+              {open && (
+                <div id={contentId} className="doc-group-body">
+                  {renderItems(inGroup, section)}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </Flex>
+    );
+  }
+
+  const docList = !hasDocs ? (
+    <EmptyState key="list" onCreate={openFreshUploadDialog} />
+  ) : !shown.length ? (
+    <Card key="list" size="2" mb="5" data-flip-key="empty-project">
       <Text size="2" color="gray" as="p">
         {viewRing
           ? `No documents in “${keyringLabel(viewRing)}” yet. Create one while it is selected, or move documents here from their cards under All projects.`
           : 'Every document here is in a project.'}
       </Text>
     </Card>
+  ) : !groups.length ? (
+    <Card key="list" size="2" mb="5" data-flip-key="no-match">
+      <Flex justify="between" align="center" gap="3" wrap="wrap">
+        <Text size="2" color="gray">
+          {filtering ? 'No documents match.' : 'No documents here.'}
+        </Text>
+        {filtering && (
+          <Button size="1" variant="soft" color="gray" onClick={clearFilter}>
+            Clear search and tags
+          </Button>
+        )}
+      </Flex>
+    </Card>
+  ) : sectioned ? (
+    <Flex key="list" direction="column" gap="5" mb="5">
+      {sectionByProject(groups, rings).map(({ project, groups: inSection }) => (
+        <section
+          key={project?.id ?? 'unfiled'}
+          className="doc-section"
+          aria-label={project ? keyringLabel(project) : 'Not in a project'}
+          data-flip-key={`section:${project?.id ?? 'unfiled'}`}
+        >
+          <Flex justify="between" align="baseline" gap="3" mb="2" className="doc-section-head">
+            <Heading as="h3" size="3" weight="medium">
+              {project ? keyringLabel(project) : 'Not in a project'}{' '}
+              <Text size="2" color="gray" weight="regular">
+                {inSection.length}
+              </Text>
+            </Heading>
+            <Button
+              size="1"
+              variant="ghost"
+              color="gray"
+              onClick={() => setRingView(project?.id ?? 'unfiled')}
+            >
+              Show only this
+            </Button>
+          </Flex>
+          {renderGroups(inSection, project?.id ?? 'unfiled')}
+        </section>
+      ))}
+    </Flex>
+  ) : (
+    <Box key="list" mb="5">
+      {renderGroups(groups, null)}
+    </Box>
   );
 
   const documents = (
@@ -413,7 +818,13 @@ export function HomePage() {
           )}
         </Flex>
 
-        {hasDocs ? [switcher, projectErrorCallout, docList, docTools] : [docTools, docList]}
+        <TagColorsProvider tags={knownTags}>
+          <FlipGroup>
+            {hasDocs
+              ? [switcher, toolbar, projectErrorCallout, docList, docTools]
+              : [docTools, docList]}
+          </FlipGroup>
+        </TagColorsProvider>
       </Container>
     </section>
   );
@@ -533,6 +944,10 @@ function LandingFooter() {
                     history, invite roles, and optional document password hashes when enabled.
                   </Text>
                   <Text as="p" size="2">
+                    If you sync your devices, it also keeps each project's access links, and the
+                    groups and tags you give its documents.
+                  </Text>
+                  <Text as="p" size="2">
                     Data is retained until removed by an administrator of the corresponding document
                     or by the operator of this deployment.
                   </Text>
@@ -632,28 +1047,36 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
   );
 }
 
+interface RecentItemProps {
+  doc: RecentDoc;
+  /** Documents that belong with this one, listed here instead of as items. */
+  companions: RecentDoc[];
+  /** The projects it is in, when nothing else on screen says so. */
+  projects: Keyring[];
+  /** Copy link, tags, project and remove. */
+  actions: React.ReactNode;
+  /** Tag keys the list is filtered by, to show those tags as chosen. */
+  tagFilter: readonly string[];
+  onTagClick: (tag: string) => void;
+  flipKey: string;
+  /** The date the list is sorted by, or when it was last opened. */
+  date: { kind: 'opened' | 'changed'; at: number };
+}
+
 function RecentCard({
   doc,
   companions,
   projects,
-  projectMenu,
-  removeLabel,
-  onRemove,
-}: {
-  doc: RecentDoc;
-  /** Documents that belong with this one, listed here instead of as cards. */
-  companions: RecentDoc[];
-  /** The projects it is in, when the list mixes several. */
-  projects: Keyring[];
-  projectMenu: React.ReactNode;
-  /** Says what the ✕ also removes: the document leaves every ring holding it. */
-  removeLabel: string;
-  onRemove: () => void;
-}) {
+  actions,
+  tagFilter,
+  onTagClick,
+  flipKey,
+  date,
+}: RecentItemProps) {
   const updatedSinceVisit = doc.updated_at > doc.visited_at;
   const url = openUrlFor(doc);
   return (
-    <Card size="2" className="recent-card">
+    <Card size="2" className="recent-card" data-flip-key={flipKey}>
       {/* Real <a> overlay so the URL appears in the browser's status
           bar on hover and middle/cmd-click open in a new tab. The
           IconButton sits above this overlay via CSS z-index. */}
@@ -669,75 +1092,171 @@ function RecentCard({
               {doc.title}
             </Heading>
             <Flex align="center" gap="1">
-              {doc.invite_token && (
-                <CopyAccessLinkButton
-                  uid={doc.uid}
-                  token={doc.invite_token}
-                  role={doc.role}
-                  className="recent-card-action"
-                />
-              )}
-              {projectMenu}
-              <Tooltip content={removeLabel}>
-                <IconButton
-                  variant="ghost"
-                  size="1"
-                  color="gray"
-                  aria-label={removeLabel}
-                  className="recent-card-action"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onRemove();
-                  }}
-                >
-                  <Cross2Icon />
-                </IconButton>
-              </Tooltip>
+              {actions}
             </Flex>
           </Flex>
           <Flex gap="2" mt="2" wrap="wrap" align="center">
-            <FormatBadge format={doc.format} />
-            <Badge variant="soft" color={appRoleColor(doc.role)} size="1" className="role-badge">
-              {doc.role}
-            </Badge>
-            {doc.password_protected && (
-              <Badge color="amber" variant="soft" size="1">
-                <LockClosedIcon />
-              </Badge>
-            )}
-            {updatedSinceVisit && (
-              <Badge color="green" variant="soft" size="1">
-                New since last visit
-              </Badge>
-            )}
-            {projects.map((ring) => (
-              <Badge key={ring.id} color="gray" variant="outline" size="1">
-                {keyringLabel(ring)}
-              </Badge>
-            ))}
+            <DocBadges doc={doc} updatedSinceVisit={updatedSinceVisit} projects={projects} />
           </Flex>
-          {companions.length > 0 && (
-            <ul
-              className="recent-card-companions"
-              aria-label={`Documents that belong with ${doc.title}`}
-            >
-              {companions.map((c) => (
-                <li key={c.uid}>
-                  <Link to={openUrlFor(c)} className="recent-card-companion">
-                    <FileTextIcon aria-hidden />
-                    {c.title}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-          <Text size="1" color="gray" mt="3" as="div" title={formatTimestampLong(doc.visited_at)}>
-            Last opened {formatRelative(doc.visited_at)}
+          <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} flipKey={flipKey} />
+          {companions.length > 0 && <Companions doc={doc} companions={companions} />}
+          <Text size="1" color="gray" mt="3" as="div" title={formatTimestampLong(date.at)}>
+            Last {date.kind} {formatRelative(date.at)}
           </Text>
         </Box>
       </Flex>
     </Card>
+  );
+}
+
+/** One line per card in the list layout: the same document, denser. */
+function RecentRow({
+  doc,
+  companions,
+  projects,
+  actions,
+  tagFilter,
+  onTagClick,
+  flipKey,
+  date,
+}: RecentItemProps) {
+  const updatedSinceVisit = doc.updated_at > doc.visited_at;
+  return (
+    <li className="doc-row recent-card" data-flip-key={flipKey}>
+      <Link to={openUrlFor(doc)} className="recent-card-link" aria-label={`Open ${doc.title}`} />
+      <Box className="doc-row-main">
+        <Text as="div" size="2" weight="medium" className="doc-row-title recent-card-title">
+          {doc.title}
+        </Text>
+        <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} flipKey={flipKey} />
+        {companions.length > 0 && <Companions doc={doc} companions={companions} />}
+      </Box>
+      <Flex gap="2" align="center" wrap="wrap" className="doc-row-badges">
+        <DocBadges doc={doc} updatedSinceVisit={updatedSinceVisit} projects={projects} />
+      </Flex>
+      <Text
+        size="1"
+        color="gray"
+        className="doc-row-date"
+        title={`Last ${date.kind} ${formatTimestampLong(date.at)}`}
+      >
+        {formatRelative(date.at)}
+      </Text>
+      <Flex align="center" gap="1" className="doc-row-actions">
+        {actions}
+      </Flex>
+    </li>
+  );
+}
+
+function DocBadges({
+  doc,
+  updatedSinceVisit,
+  projects,
+}: {
+  doc: RecentDoc;
+  updatedSinceVisit: boolean;
+  projects: Keyring[];
+}) {
+  return (
+    <>
+      <FormatBadge format={doc.format} />
+      <Badge variant="soft" color={appRoleColor(doc.role)} size="1" className="role-badge">
+        {doc.role}
+      </Badge>
+      {doc.password_protected && (
+        <Badge color="amber" variant="soft" size="1">
+          <LockClosedIcon />
+        </Badge>
+      )}
+      {updatedSinceVisit && (
+        <Badge color="green" variant="soft" size="1">
+          New since last visit
+        </Badge>
+      )}
+      {projects.map((ring) => (
+        <Badge key={ring.id} color="gray" variant="outline" size="1">
+          {keyringLabel(ring)}
+        </Badge>
+      ))}
+    </>
+  );
+}
+
+/** A document's tags; each one filters the list by it. */
+function DocTags({
+  doc,
+  tagFilter,
+  onTagClick,
+  flipKey,
+}: {
+  doc: RecentDoc;
+  tagFilter: readonly string[];
+  onTagClick: (tag: string) => void;
+  /** The item's own key, which the tags' keys extend. */
+  flipKey: string;
+}) {
+  if (!doc.tags?.length) return null;
+  return (
+    <Flex gap="1" wrap="wrap" mt="2" className="doc-tags" role="group" aria-label="Tags">
+      {doc.tags.map((tag) => (
+        <TagButton
+          key={tag}
+          tag={tag}
+          active={tagFilter.includes(tagKey(tag))}
+          flipKey={`${flipKey}|tag:${tagKey(tag)}`}
+          onClick={() => onTagClick(tag)}
+        />
+      ))}
+    </Flex>
+  );
+}
+
+function TagButton({
+  tag,
+  active,
+  flipKey,
+  onClick,
+}: {
+  tag: string;
+  active: boolean;
+  flipKey: string;
+  onClick: () => void;
+}) {
+  const tagColor = useTagColor();
+  return (
+    <Badge asChild size="1" color={tagColor(tag)} variant={active ? 'solid' : 'soft'}>
+      <button
+        type="button"
+        data-flip-key={flipKey}
+        data-flip-exit="over"
+        className="doc-tag"
+        aria-pressed={active}
+        title={active ? `Stop filtering by ${tag}` : `Show only documents tagged ${tag}`}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onClick();
+        }}
+      >
+        {tag}
+      </button>
+    </Badge>
+  );
+}
+
+function Companions({ doc, companions }: { doc: RecentDoc; companions: RecentDoc[] }) {
+  return (
+    <ul className="recent-card-companions" aria-label={`Documents that belong with ${doc.title}`}>
+      {companions.map((c) => (
+        <li key={c.uid}>
+          <Link to={openUrlFor(c)} className="recent-card-companion">
+            <FileTextIcon aria-hidden />
+            {c.title}
+          </Link>
+        </li>
+      ))}
+    </ul>
   );
 }
 

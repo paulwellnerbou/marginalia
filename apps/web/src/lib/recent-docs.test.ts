@@ -3,12 +3,14 @@
 import { beforeEach, expect, test } from 'bun:test';
 import type { KeyringDocEntry } from './api.js';
 import {
+  allTags,
   groupRecentDocs,
   loadRecentDocs,
   mergeKeyringDocs,
   type RecentDoc,
   recordVisit,
   removeFromRecent,
+  setRecentDocTags,
   updateRecentDocToken,
 } from './recent-docs.js';
 
@@ -241,4 +243,44 @@ test('a visit keeps the rings a document is in', () => {
   mergeKeyringDocs([entry({ doc_uid: 'doc-1' })], 'ring-a');
   recordVisit(local({ uid: 'doc-1' }));
   expect(loadRecentDocs()[0]?.rings).toEqual(['ring-a']);
+});
+
+test('a pull brings tags, summary and about; an older server leaves them alone', () => {
+  mergeKeyringDocs([entry({ tags: ['draft'], summary: 'A blurb.', about: 'Notes.' })], 'ring-a');
+  expect(loadRecentDocs()[0]).toMatchObject({
+    tags: ['draft'],
+    summary: 'A blurb.',
+    about: 'Notes.',
+  });
+
+  mergeKeyringDocs([entry()], 'ring-a');
+  expect(loadRecentDocs()[0]).toMatchObject({ tags: ['draft'], summary: 'A blurb.' });
+
+  mergeKeyringDocs([entry({ tags: [], summary: null, about: null })], 'ring-a');
+  const doc = loadRecentDocs()[0];
+  expect(doc?.tags).toBeUndefined();
+  expect(doc?.summary).toBeUndefined();
+  expect(doc?.about).toBeUndefined();
+});
+
+test('a visit keeps the tags and texts a pull brought', () => {
+  mergeKeyringDocs([entry({ tags: ['fiction'], summary: 'A blurb.' })], 'ring-a');
+  recordVisit(local({ title: 'Visited' }));
+  expect(loadRecentDocs()[0]).toMatchObject({
+    title: 'Visited',
+    tags: ['fiction'],
+    summary: 'A blurb.',
+    rings: ['ring-a'],
+  });
+});
+
+test('tags are set locally and every tag in use is listed once', () => {
+  recordVisit(local({ uid: 'a' }));
+  recordVisit(local({ uid: 'b' }));
+  setRecentDocTags('a', ['Zeta', 'alpha']);
+  setRecentDocTags('b', ['ALPHA', 'beta']);
+  // The newest visit comes first, so its spelling is the one kept.
+  expect(allTags(loadRecentDocs())).toEqual(['ALPHA', 'beta', 'Zeta']);
+  setRecentDocTags('a', []);
+  expect(loadRecentDocs().find((d) => d.uid === 'a')?.tags).toBeUndefined();
 });

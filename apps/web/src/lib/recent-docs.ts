@@ -45,6 +45,13 @@ export interface RecentDoc {
    * pull or of a change made here. Absent means none.
    */
   rings?: string[];
+  /** The person's own tags, synced through the rings holding it. */
+  tags?: string[];
+  /** The one group it is filed under, synced like the tags. */
+  group?: string;
+  /** Plain text of the summary and about regions, as a ring last reported them. */
+  summary?: string;
+  about?: string;
 }
 
 /** Build the URL we should navigate to when re-opening a recent doc. */
@@ -98,11 +105,81 @@ export function recordVisit(doc: RecentDoc): void {
   const removed = loadRemovalTombstones();
   if (removed.delete(doc.uid)) saveRemovalTombstones(removed);
   const all = loadRecentDocs();
-  // The visit says nothing about which rings hold the document.
-  const rings = doc.rings ?? all.find((d) => d.uid === doc.uid)?.rings;
+  const prev = all.find((d) => d.uid === doc.uid);
+  // The visit says nothing about rings, tags or the ring-reported texts.
+  const rings = doc.rings ?? prev?.rings;
+  const tags = doc.tags ?? prev?.tags;
+  const group = doc.group ?? prev?.group;
+  const summary = doc.summary ?? prev?.summary;
+  const about = doc.about ?? prev?.about;
   const list = all.filter((d) => d.uid !== doc.uid);
-  list.unshift({ ...doc, ...(rings?.length ? { rings } : {}) });
+  list.unshift({
+    ...doc,
+    ...(rings?.length ? { rings } : {}),
+    ...(tags?.length ? { tags } : {}),
+    ...(group ? { group } : {}),
+    ...(summary ? { summary } : {}),
+    ...(about ? { about } : {}),
+  });
   save(list);
+}
+
+/** Put a document in a group in the local list, or in none. */
+export function setRecentDocGroup(uid: string, group: string | null): void {
+  save(
+    loadRecentDocs().map((d) => {
+      if (d.uid !== uid) return d;
+      const { group: _, ...rest } = d;
+      return group ? { ...rest, group } : rest;
+    }),
+  );
+}
+
+/** Every group in use, in the spelling first seen, alphabetically. */
+export function allGroups(docs: readonly RecentDoc[]): string[] {
+  return uniqueNames(docs.flatMap((doc) => (doc.group ? [doc.group] : [])));
+}
+
+/** Names once each, ignoring case, in the spelling first seen, alphabetically. */
+export function uniqueNames(names: Iterable<string>): string[] {
+  const seen = new Map<string, string>();
+  for (const name of names) {
+    if (!seen.has(name.toLocaleLowerCase())) seen.set(name.toLocaleLowerCase(), name);
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+}
+
+/** Replace a document's tags in the local list. */
+export function setRecentDocTags(uid: string, tags: readonly string[]): void {
+  save(loadRecentDocs().map((d) => (d.uid === uid ? withTags(d, tags) : d)));
+}
+
+function withTags(doc: RecentDoc, tags: readonly string[] | undefined): RecentDoc {
+  const { tags: _, ...rest } = doc;
+  return tags?.length ? { ...rest, tags: [...tags] } : rest;
+}
+
+/** Both lists' tags, the first's spelling winning when two differ only in case. */
+export function unionTags(a: readonly string[], b: readonly string[]): string[] {
+  const seen = new Set<string>();
+  return [...a, ...b].filter((tag) => {
+    const key = tag.toLocaleLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Every tag in use, in the case first seen, alphabetically. */
+export function allTags(docs: readonly RecentDoc[]): string[] {
+  const seen = new Map<string, string>();
+  for (const doc of docs) {
+    for (const tag of doc.tags ?? []) {
+      const key = tag.toLocaleLowerCase();
+      if (!seen.has(key)) seen.set(key, tag);
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
 function save(list: RecentDoc[]): RecentDoc[] {
@@ -209,7 +286,13 @@ export function removeFromRecent(uid: string): void {
 export function mergeKeyringDocs(
   incoming: KeyringDocEntry[],
   ringId?: string,
-  opts: { acknowledgeRemovals?: boolean } = {},
+  opts: {
+    acknowledgeRemovals?: boolean;
+    /** A document's tags across every ring that answered, from a pull of them all. */
+    tagsOf?: (uid: string) => string[] | undefined;
+    /** Likewise its group; null for none, undefined when no ring said. */
+    groupOf?: (uid: string) => string | null | undefined;
+  } = {},
 ): RecentDoc[] {
   const byUid = new Map(loadRecentDocs().map((d) => [d.uid, d]));
   const incomingUids = new Set(incoming.map((entry) => entry.doc_uid));
@@ -225,6 +308,28 @@ export function mergeKeyringDocs(
     // failed to mention one. Falling back would keep a cover removed on
     // another device on this card, pointing at a detached asset.
     const cover = entry.cover;
+    // An older server says nothing of these, and then this browser's stand.
+    // Every change is written to all rings holding a document, so they only
+    // differ when a write failed or an older client filed it; their union
+    // keeps a tag rather than letting whichever ring came last drop it.
+    const inOtherRings = !!local?.rings?.some((id) => id !== ringId);
+    const tags =
+      opts.tagsOf?.(entry.doc_uid) ??
+      (entry.tags === undefined
+        ? local?.tags
+        : inOtherRings
+          ? unionTags(entry.tags, local?.tags ?? [])
+          : entry.tags);
+    // One group, so no union: a ring that names one beats one that names none.
+    const fromPull = opts.groupOf?.(entry.doc_uid);
+    const group =
+      fromPull !== undefined
+        ? fromPull
+        : entry.group === undefined
+          ? (local?.group ?? null)
+          : (entry.group ?? (inOtherRings ? (local?.group ?? null) : null));
+    const summary = entry.summary !== undefined ? entry.summary : (local?.summary ?? null);
+    const about = entry.about !== undefined ? entry.about : (local?.about ?? null);
     const merged: RecentDoc = {
       uid: entry.doc_uid,
       title: entry.title ?? local?.title ?? entry.doc_uid.slice(0, 8),
@@ -238,6 +343,10 @@ export function mergeKeyringDocs(
       updated_at: Math.max(entry.updated_at, local?.updated_at ?? 0),
       invite_token: entry.invite_token,
       ...(cover ? { cover } : {}),
+      ...(tags?.length ? { tags } : {}),
+      ...(group ? { group } : {}),
+      ...(summary ? { summary } : {}),
+      ...(about ? { about } : {}),
       // The server's answer when it gives one (null: stands alone); an
       // older server says nothing, and then this browser's is all there is.
       ...(entry.folder_uid !== undefined
@@ -348,7 +457,19 @@ function coerceRecentDoc(v: unknown): RecentDoc[] {
   const rings = Array.isArray(r.rings)
     ? r.rings.filter((id): id is string => typeof id === 'string')
     : [];
-  return [rings.length ? { ...out, rings } : out];
+  const tags = Array.isArray(r.tags)
+    ? r.tags.filter((tag): tag is string => typeof tag === 'string' && tag.length > 0)
+    : [];
+  return [
+    {
+      ...out,
+      ...(rings.length ? { rings } : {}),
+      ...(tags.length ? { tags } : {}),
+      ...(typeof r.group === 'string' && r.group ? { group: r.group } : {}),
+      ...(typeof r.summary === 'string' && r.summary ? { summary: r.summary } : {}),
+      ...(typeof r.about === 'string' && r.about ? { about: r.about } : {}),
+    },
+  ];
 }
 
 function coerceCover(v: unknown): DocumentCover | null {
