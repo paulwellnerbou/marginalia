@@ -155,3 +155,31 @@ test('search finds a document by its group', () => {
   const d = doc({ title: 'Notes', group: 'Second draft' });
   expect(docMatches(d, { words: searchWords('second'), tags: [] }, searchText(d, []))).toBe(true);
 });
+
+test('cards sort newest first by when they were opened or changed, or by title', async () => {
+  const { sortCards } = await import('./doc-filter.js');
+  const card = (
+    uid: string,
+    title: string,
+    visited: number,
+    updated: number,
+    companion?: number,
+  ) => ({
+    doc: doc({ uid, title, visited_at: visited, updated_at: updated }),
+    companions:
+      companion === undefined
+        ? []
+        : [doc({ uid: `${uid}-c`, title: 'c', visited_at: companion, updated_at: 0 })],
+  });
+  const cards = [
+    card('a', 'Part 10', 100, 900),
+    card('b', 'part 2', 300, 100),
+    card('c', 'Appendix', 200, 500, 400),
+  ];
+  const order = (sort: 'opened' | 'changed' | 'name') =>
+    sortCards(cards, sort).map((c) => c.doc.uid);
+  // A card is as recently opened as the latest document on it.
+  expect(order('opened')).toEqual(['c', 'b', 'a']);
+  expect(order('changed')).toEqual(['a', 'c', 'b']);
+  expect(order('name')).toEqual(['c', 'b', 'a']);
+});

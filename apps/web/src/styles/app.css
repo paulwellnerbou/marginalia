@@ -3707,19 +3707,24 @@ button.primary:disabled {
 }
 
 /* List layout: one row per card, sharing the card's link overlay and
-   lifted actions. */
+   lifted actions. The list holds the columns and every row takes them
+   (subgrid), so badges, dates and buttons line up from row to row. */
 .doc-list {
+  --doc-row-line: 1.5rem;
   list-style: none;
   margin: 0;
   padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  column-gap: 1rem;
 }
 /* Each row draws its own share of the list's frame and background, so the
    frame's edges travel with the rows as they come, go and slide. */
 .doc-row.recent-card {
+  grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 0.75rem;
+  grid-template-columns: subgrid;
+  align-items: start;
   padding: 0.6rem 0.75rem;
   background: var(--color-panel-solid);
   border: 1px solid var(--gray-a5);
@@ -3753,22 +3758,54 @@ button.primary:disabled {
   min-width: 0;
 }
 .doc-row-title {
-  /* Room for a title before the badges give way to the next line. */
-  flex: 1 1 12rem;
+  line-height: var(--doc-row-line);
   overflow-wrap: anywhere;
+}
+/* Every cell beside the title sits on the title's first line. */
+.doc-row-badges,
+.doc-row-date,
+.doc-row-actions {
+  min-height: var(--doc-row-line);
+  display: flex;
+  align-items: center;
+}
+.doc-row-date {
+  justify-content: flex-end;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .doc-row .doc-tags,
 .doc-row .recent-card-companions {
-  margin-top: 0.35rem;
+  margin-top: 0.3rem;
 }
-.doc-row-opened {
-  white-space: nowrap;
+/* A row that left has no list to take its columns from. */
+.flip-ghosts .doc-row.recent-card {
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  column-gap: 1rem;
 }
+/* A phone has room for the title and the buttons side by side; the
+   badges go underneath and the date is left out. */
 @media (max-width: 519px) {
-  .doc-row.recent-card {
+  .doc-list {
     grid-template-columns: minmax(0, 1fr) auto;
   }
-  .doc-row-opened {
+  .doc-row.recent-card,
+  .flip-ghosts .doc-row.recent-card {
+    grid-template-areas:
+      "main actions"
+      "badges badges";
+  }
+  .doc-row-main {
+    grid-area: main;
+  }
+  .doc-row-actions {
+    grid-area: actions;
+  }
+  .doc-row-badges {
+    grid-area: badges;
+    margin-top: 0.3rem;
+  }
+  .doc-row-date {
     display: none;
   }
 }

@@ -28,6 +28,7 @@ import {
   Heading,
   IconButton,
   SegmentedControl,
+  Select,
   Separator,
   Text,
   TextField,
@@ -63,19 +64,24 @@ import {
 } from '../lib/api.js';
 import { apiErrorMessage } from '../lib/apiErrorMessage.js';
 import {
+  cardDate,
   type DocFilter,
   type DocLayout,
+  type DocSort,
   filterGroups,
   foldKey,
   isFiltering,
   loadDocLayout,
+  loadDocSort,
   loadFoldedGroups,
   saveDocLayout,
+  saveDocSort,
   saveFoldedGroups,
   searchText,
   searchWords,
   sectionByGroup,
   sectionByProject,
+  sortCards,
   tagKey,
 } from '../lib/doc-filter.js';
 import { formatTimestampLong } from '../lib/format-time.js';
@@ -186,9 +192,12 @@ export function HomePage() {
   /** Tag keys every listed document must carry. */
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [layout, setLayout] = useState<DocLayout>(() => loadDocLayout());
+  const [sort, setSort] = useState<DocSort>(() => loadDocSort());
   const [folded, setFolded] = useState<Set<string>>(() => loadFoldedGroups());
   // While searching, every group opens so nothing found stays hidden; what
-  // is folded then is folded for that search only.
+  // is folded then is folded for that search only, and let go when it ends.
+  // Let go then rather than when the next search starts, which would show
+  // the old folds for a frame and animate them open.
   const [foldedWhileFiltering, setFoldedWhileFiltering] = useState<Set<string>>(() => new Set());
 
   function refreshRecent() {
@@ -373,7 +382,9 @@ export function HomePage() {
     const byProject = new Map<string, RecentDoc[]>();
     for (const doc of recent) {
       for (const id of doc.rings?.length ? doc.rings : ['']) {
-        byProject.set(id, [...(byProject.get(id) ?? []), doc]);
+        const docs = byProject.get(id);
+        if (docs) docs.push(doc);
+        else byProject.set(id, [doc]);
       }
     }
     return new Map([...byProject].map(([id, docs]) => [id, allGroups(docs)]));
@@ -388,7 +399,7 @@ export function HomePage() {
   const filter: DocFilter = { words: searchWords(query), tags: activeTags };
   const filtering = isFiltering(filter);
   useEffect(() => {
-    if (filtering) setFoldedWhileFiltering(new Set());
+    if (!filtering) setFoldedWhileFiltering(new Set());
   }, [filtering]);
 
   function toggleFold(key: string) {
@@ -410,10 +421,9 @@ export function HomePage() {
   const filterTags = knownTags.filter(
     (tag) => shownTagKeys.has(tagKey(tag)) || activeTags.includes(tagKey(tag)),
   );
-  const groups = filterGroups(
-    groupRecentDocs(shown),
-    filter,
-    (doc) => searchTexts.get(doc.uid) ?? '',
+  const groups = sortCards(
+    filterGroups(groupRecentDocs(shown), filter, (doc) => searchTexts.get(doc.uid) ?? ''),
+    sort,
   );
   // Every project at once is read project by project.
   const sectioned = several && shownView === 'all';
@@ -433,6 +443,11 @@ export function HomePage() {
   function chooseLayout(next: DocLayout) {
     setLayout(next);
     saveDocLayout(next);
+  }
+
+  function chooseSort(next: DocSort) {
+    setSort(next);
+    saveDocSort(next);
   }
 
   const switcher = several && hasDocs && (
@@ -492,6 +507,19 @@ export function HomePage() {
             </TextField.Slot>
           )}
         </TextField.Root>
+        <Select.Root
+          value={sort}
+          onValueChange={(next) =>
+            chooseSort(next === 'changed' || next === 'name' ? next : 'opened')
+          }
+        >
+          <Select.Trigger variant="surface" aria-label="Sort documents by" className="doc-sort" />
+          <Select.Content position="popper" align="end">
+            <Select.Item value="opened">Last opened</Select.Item>
+            <Select.Item value="changed">Last changed</Select.Item>
+            <Select.Item value="name">Name</Select.Item>
+          </Select.Content>
+        </Select.Root>
         <SegmentedControl.Root
           value={layout}
           onValueChange={(next) => chooseLayout(next === 'list' ? 'list' : 'tiles')}
@@ -637,6 +665,10 @@ export function HomePage() {
       projects: several && shownView === 'all' && !sectioned ? projects : [],
       actions,
       tagFilter: activeTags,
+      date: {
+        kind: sort === 'changed' ? ('changed' as const) : ('opened' as const),
+        at: cardDate({ doc: r, companions }, sort),
+      },
       onTagClick: toggleTag,
       flipKey,
     };
@@ -912,6 +944,10 @@ function LandingFooter() {
                     history, invite roles, and optional document password hashes when enabled.
                   </Text>
                   <Text as="p" size="2">
+                    If you sync your devices, it also keeps each project's access links, and the
+                    groups and tags you give its documents.
+                  </Text>
+                  <Text as="p" size="2">
                     Data is retained until removed by an administrator of the corresponding document
                     or by the operator of this deployment.
                   </Text>
@@ -1023,6 +1059,8 @@ interface RecentItemProps {
   tagFilter: readonly string[];
   onTagClick: (tag: string) => void;
   flipKey: string;
+  /** The date the list is sorted by, or when it was last opened. */
+  date: { kind: 'opened' | 'changed'; at: number };
 }
 
 function RecentCard({
@@ -1033,6 +1071,7 @@ function RecentCard({
   tagFilter,
   onTagClick,
   flipKey,
+  date,
 }: RecentItemProps) {
   const updatedSinceVisit = doc.updated_at > doc.visited_at;
   const url = openUrlFor(doc);
@@ -1061,8 +1100,8 @@ function RecentCard({
           </Flex>
           <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} flipKey={flipKey} />
           {companions.length > 0 && <Companions doc={doc} companions={companions} />}
-          <Text size="1" color="gray" mt="3" as="div" title={formatTimestampLong(doc.visited_at)}>
-            Last opened {formatRelative(doc.visited_at)}
+          <Text size="1" color="gray" mt="3" as="div" title={formatTimestampLong(date.at)}>
+            Last {date.kind} {formatRelative(date.at)}
           </Text>
         </Box>
       </Flex>
@@ -1079,28 +1118,29 @@ function RecentRow({
   tagFilter,
   onTagClick,
   flipKey,
+  date,
 }: RecentItemProps) {
   const updatedSinceVisit = doc.updated_at > doc.visited_at;
   return (
     <li className="doc-row recent-card" data-flip-key={flipKey}>
       <Link to={openUrlFor(doc)} className="recent-card-link" aria-label={`Open ${doc.title}`} />
       <Box className="doc-row-main">
-        <Flex align="center" gap="2" wrap="wrap" className="doc-row-head">
-          <Text size="2" weight="medium" className="doc-row-title recent-card-title">
-            {doc.title}
-          </Text>
-          <DocBadges doc={doc} updatedSinceVisit={updatedSinceVisit} projects={projects} />
-        </Flex>
+        <Text as="div" size="2" weight="medium" className="doc-row-title recent-card-title">
+          {doc.title}
+        </Text>
         <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} flipKey={flipKey} />
         {companions.length > 0 && <Companions doc={doc} companions={companions} />}
       </Box>
+      <Flex gap="2" align="center" wrap="wrap" className="doc-row-badges">
+        <DocBadges doc={doc} updatedSinceVisit={updatedSinceVisit} projects={projects} />
+      </Flex>
       <Text
         size="1"
         color="gray"
-        className="doc-row-opened"
-        title={`Last opened ${formatTimestampLong(doc.visited_at)}`}
+        className="doc-row-date"
+        title={`Last ${date.kind} ${formatTimestampLong(date.at)}`}
       >
-        {formatRelative(doc.visited_at)}
+        {formatRelative(date.at)}
       </Text>
       <Flex align="center" gap="1" className="doc-row-actions">
         {actions}

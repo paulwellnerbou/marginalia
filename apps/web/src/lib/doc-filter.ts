@@ -180,6 +180,47 @@ export function sectionByProject<P extends { id: string }>(
   return sections.filter((section) => section.groups.length > 0);
 }
 
+export type DocSort = 'opened' | 'changed' | 'name';
+
+/**
+ * When a card was last opened or changed: the latest of its documents, as
+ * a folder is in use when any document in it is.
+ */
+export function cardDate(card: RecentGroup, sort: DocSort): number {
+  const field = sort === 'changed' ? 'updated_at' : 'visited_at';
+  return Math.max(card.doc[field], ...card.companions.map((d) => d[field]));
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+/** Cards newest first by date, or by title with numbers in number order ("Part 2" before "Part 10"). */
+export function sortCards(cards: readonly RecentGroup[], sort: DocSort): RecentGroup[] {
+  return [...cards].sort((a, b) =>
+    sort === 'name'
+      ? collator.compare(a.doc.title, b.doc.title) || a.doc.uid.localeCompare(b.doc.uid)
+      : cardDate(b, sort) - cardDate(a, sort),
+  );
+}
+
+const SORT_KEY = 'marginalia.home.sort';
+
+export function loadDocSort(): DocSort {
+  try {
+    const stored = localStorage.getItem(SORT_KEY);
+    return stored === 'changed' || stored === 'name' ? stored : 'opened';
+  } catch {
+    return 'opened';
+  }
+}
+
+export function saveDocSort(sort: DocSort): void {
+  try {
+    localStorage.setItem(SORT_KEY, sort);
+  } catch {
+    // Remembered for this page only.
+  }
+}
+
 export type DocLayout = 'tiles' | 'list';
 
 const LAYOUT_KEY = 'marginalia.home.layout';
