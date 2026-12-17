@@ -1464,12 +1464,18 @@ export interface KeyringDocEntry {
   updated_at: number;
   added_at: number;
   cover: DocumentCover | null;
+  /** The person's tags for it in this ring. Absent from older servers. */
+  tags?: string[];
+  /** Plain text of the summary and about regions. Absent from older servers. */
+  summary?: string | null;
+  about?: string | null;
 }
 
 export interface KeyringSeed {
   doc_uid: string;
   invite_token: string;
   title?: string;
+  tags?: string[];
 }
 
 /** Mint a keyring, seeded with the credentials this browser already holds. */
@@ -1527,12 +1533,24 @@ export function rotateKeyring(
 export function putKeyringDoc(
   token: string,
   uid: string,
-  payload: { invite_token: string; title?: string },
+  payload: { invite_token: string; title?: string; tags?: string[] },
 ): Promise<{ ok: true }> {
   return request(`/api/keyrings/self/docs/${encodeURIComponent(uid)}`, {
     method: 'PUT',
     headers: { [KEYRING_HEADER]: token },
     body: JSON.stringify(payload),
+  });
+}
+
+export function patchKeyringDocTags(
+  token: string,
+  uid: string,
+  tags: readonly string[],
+): Promise<{ tags: string[] }> {
+  return request(`/api/keyrings/self/docs/${encodeURIComponent(uid)}`, {
+    method: 'PATCH',
+    headers: { [KEYRING_HEADER]: token },
+    body: JSON.stringify({ tags }),
   });
 }
 

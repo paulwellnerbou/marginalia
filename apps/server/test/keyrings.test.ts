@@ -42,6 +42,9 @@ interface KeyringWire {
     format: string;
     password_protected: boolean;
     cover: { ref_name: string; asset_id: string; mime: string } | null;
+    tags?: string[];
+    summary?: string | null;
+    about?: string | null;
   }>;
 }
 
@@ -919,6 +922,118 @@ describe('keyrings API', () => {
         await limited.close();
       }
     });
+  });
+
+  async function pull(token: string): Promise<KeyringWire> {
+    const res = await app.hono.fetch(
+      new Request('http://test/api/keyrings/self', {
+        headers: headersFor(PHONE, { [KEYRING_HEADER]: token }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    return (await res.json()) as KeyringWire;
+  }
+
+  async function patchTags(token: string, docUid: string, tags: unknown): Promise<Response> {
+    return app.hono.fetch(
+      new Request(`http://test/api/keyrings/self/docs/${docUid}`, {
+        method: 'PATCH',
+        headers: ringHeaders(LAPTOP, token),
+        body: JSON.stringify({ tags }),
+      }),
+    );
+  }
+
+  test('tags set on one device reach the other, tidied', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token },
+    ]);
+    expect(ring.docs[0]?.tags).toEqual([]);
+
+    const res = await patchTags(ring.token, doc.uid, ['  Client  A ', 'draft', 'Draft', '']);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { tags: string[] }).tags).toEqual(['Client A', 'draft']);
+    expect((await pull(ring.token)).docs[0]?.tags).toEqual(['Client A', 'draft']);
+
+    expect((await patchTags(ring.token, doc.uid, [])).status).toBe(200);
+    expect((await pull(ring.token)).docs[0]?.tags).toEqual([]);
+  });
+
+  test('a visit that pushes no tags keeps the ring’s', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token },
+    ]);
+    await patchTags(ring.token, doc.uid, ['fiction']);
+
+    expect(
+      (await putDoc(ring.token, doc.uid, { invite_token: doc.admin_invite.token })).status,
+    ).toBe(200);
+    expect((await pull(ring.token)).docs[0]?.tags).toEqual(['fiction']);
+
+    const filed = await putDoc(ring.token, doc.uid, {
+      invite_token: doc.admin_invite.token,
+      tags: ['moved'],
+    });
+    expect(filed.status).toBe(200);
+    expect((await pull(ring.token)).docs[0]?.tags).toEqual(['moved']);
+  });
+
+  test('seeds carry their tags into a new ring', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token, tags: ['a', 'b'] } as never,
+    ]);
+    expect(ring.docs[0]?.tags).toEqual(['a', 'b']);
+  });
+
+  test('tags that are not a short list of short strings are refused', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token },
+    ]);
+    expect((await patchTags(ring.token, doc.uid, 'draft')).status).toBe(400);
+    expect((await patchTags(ring.token, doc.uid, [3])).status).toBe(400);
+    expect((await patchTags(ring.token, doc.uid, ['x'.repeat(41)])).status).toBe(400);
+    const many = Array.from({ length: 21 }, (_, i) => `t${i}`);
+    expect((await patchTags(ring.token, doc.uid, many)).status).toBe(400);
+  });
+
+  test('tagging a document the ring does not hold is a 404', async () => {
+    const doc = await upload(LAPTOP);
+    const ring = await createKeyring(LAPTOP);
+    expect((await patchTags(ring.token, doc.uid, ['x'])).status).toBe(404);
+  });
+
+  test('the listing carries summary and about as plain text, following edits', async () => {
+    const doc = await upload(LAPTOP, {
+      markdown:
+        '# Book\n\n<!-- summary -->\nA *quiet* story.\n<!-- /summary -->\n\n<!-- about -->\nWritten in **2025**.\n<!-- /about -->\n\nText.\n',
+    });
+    const plain = await upload(LAPTOP, { markdown: '# Plain\n\nNo regions here.\n' });
+    const ring = await createKeyring(LAPTOP, [
+      { doc_uid: doc.uid, invite_token: doc.admin_invite.token },
+      { doc_uid: plain.uid, invite_token: plain.admin_invite.token },
+    ]);
+    const byUid = (wire: KeyringWire, uid: string) => wire.docs.find((d) => d.doc_uid === uid);
+    expect(byUid(ring, doc.uid)?.summary).toBe('A quiet story.');
+    expect(byUid(ring, doc.uid)?.about).toBe('Written in 2025.');
+    expect(byUid(ring, plain.uid)?.summary).toBeNull();
+
+    const edit = await app.hono.fetch(
+      new Request(`http://test/api/documents/${doc.uid}`, {
+        method: 'PUT',
+        headers: headersFor(LAPTOP, { [INVITE_HEADER]: doc.admin_invite.token }),
+        body: JSON.stringify({
+          markdown: '# Book\n\n<!-- summary -->\nA loud story, now longer.\n<!-- /summary -->\n',
+        }),
+      }),
+    );
+    expect(edit.status).toBe(200);
+    const after = await pull(ring.token);
+    expect(byUid(after, doc.uid)?.summary).toBe('A loud story, now longer.');
+    expect(byUid(after, doc.uid)?.about).toBeNull();
   });
 
   test('normalizePairingCode rejects anything that is not a code', () => {

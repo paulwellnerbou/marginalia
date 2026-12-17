@@ -3611,6 +3611,122 @@ button.primary:disabled {
   text-decoration: underline;
 }
 
+/* Home page: search, layout switch and tag filter above the documents. */
+.doc-toolbar .doc-search {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+/* The icons say it on a phone; the words come back with the room. */
+@media (max-width: 519px) {
+  .doc-layout-label {
+    display: none;
+  }
+}
+
+/* Tags filter the list, so on a card or row they lift above its link
+   overlay like the action buttons. */
+.doc-tag {
+  position: relative;
+  z-index: 2;
+  cursor: pointer;
+  font-family: inherit;
+  border: none;
+}
+.doc-tag-chip {
+  gap: 0.25rem;
+  padding-right: 0.2rem;
+}
+.doc-tag-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1rem;
+  height: 1rem;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.doc-tag-remove:hover,
+.doc-tag-remove:focus-visible {
+  background: var(--accent-a5);
+}
+.doc-tag-suggestion {
+  font: inherit;
+  font-size: var(--font-size-1);
+  padding: 0.05rem 0.45rem;
+  border: 1px dashed var(--gray-a7);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--gray-11);
+  cursor: pointer;
+}
+.doc-tag-suggestion:hover,
+.doc-tag-suggestion:focus-visible {
+  border-color: var(--accent-8);
+  color: var(--accent-11);
+}
+
+/* List layout: one row per card, sharing the card's link overlay and
+   lifted actions. */
+.doc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--gray-a5);
+  border-radius: var(--radius-3);
+  background: var(--color-panel-solid);
+  overflow: hidden;
+}
+.doc-row.recent-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border: none;
+  border-radius: 0;
+  transition: background-color 120ms ease;
+}
+.doc-row + .doc-row {
+  border-top: 1px solid var(--gray-a4);
+}
+.doc-row.recent-card:hover {
+  transform: none;
+  box-shadow: none;
+  background: var(--gray-a2);
+}
+.doc-row-main {
+  min-width: 0;
+}
+.doc-row-title {
+  /* Room for a title before the badges give way to the next line. */
+  flex: 1 1 12rem;
+  overflow-wrap: anywhere;
+}
+.doc-row .doc-tags,
+.doc-row .recent-card-companions {
+  margin-top: 0.35rem;
+}
+.doc-row-opened {
+  white-space: nowrap;
+}
+@media (max-width: 519px) {
+  .doc-row.recent-card {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .doc-row-opened {
+    display: none;
+  }
+}
+
+.doc-section-head {
+  border-bottom: 1px solid var(--gray-a4);
+  padding-bottom: 0.35rem;
+}
+
 /* ============================================================
  * Comment composer (proposal dialog)
  *

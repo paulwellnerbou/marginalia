@@ -92,7 +92,7 @@ export async function createApp(config: ServerConfig): Promise<App> {
   // Mounted at /api rather than /api/keyrings because redeeming a
   // pairing code is by definition not a request from a device that has
   // a keyring, so it lives outside that prefix.
-  hono.route('/api', keyringsRouter({ db, config }));
+  hono.route('/api', keyringsRouter({ db, config, store }));
   hono.route('/api', agentKeysRouter({ db }));
   // Marginalia's own MCP endpoint. Mounted after the API routes because
   // it dispatches tool calls back through this same app.

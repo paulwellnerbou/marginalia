@@ -331,6 +331,17 @@ CREATE TABLE IF NOT EXISTS keyring_docs (
 );
 CREATE INDEX IF NOT EXISTS idx_keyring_docs_invite ON keyring_docs(invite_token);
 
+-- A document's summary and about text as plain text, for the keyring
+-- listing to search. They live in the source, and reading every source on
+-- every pull is what this saves: a row is reused while source_stamp (the
+-- working file's mtime and size) still matches.
+CREATE TABLE IF NOT EXISTS doc_meta_text (
+  doc_uid       TEXT PRIMARY KEY,
+  source_stamp  TEXT NOT NULL,
+  summary       TEXT,
+  about         TEXT
+);
+
 -- Single-use URLs for uploading one asset under a set name, for an agent
 -- that holds the file on disk and cannot pass it through a tool call.
 -- Minted by an editor or admin; the URL itself is the capability, so
@@ -557,6 +568,7 @@ export interface KeyringDocRow {
   invite_token: string;
   title: string | null;
   added_at: number;
+  tags: string | null;
 }
 
 export interface KeyringAgentRow {
@@ -795,6 +807,8 @@ export function openDatabase(path: string): Database {
     );
   })();
   ensureColumn(db, 'keyrings', 'label', 'TEXT');
+  // JSON array of the person's tags for the document in this ring; NULL for none.
+  ensureColumn(db, 'keyring_docs', 'tags', 'TEXT');
   ensureColumn(db, 'document_assets', 'mime', "TEXT NOT NULL DEFAULT 'application/octet-stream'");
   ensureColumn(db, 'documents', 'repo_dir', "TEXT NOT NULL DEFAULT ''");
   // Backfill per-doc repo subpath. Always = uid for now; the legacy

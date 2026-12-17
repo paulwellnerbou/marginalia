@@ -5,6 +5,8 @@ import { readClientId, readIdentity } from '../auth.js';
 import type { ServerConfig } from '../config.js';
 import { COVER_THUMBNAIL_REF } from '../cover.js';
 import type { DocumentFormat, InviteRole, KeyringRow } from '../db.js';
+import { docMetaTexts } from '../doc-meta-text.js';
+import type { GitStore } from '../git-store.js';
 import { readNameSetAt } from '../group-links.js';
 import { newKeyringToken, newPairingCode } from '../ids.js';
 import { clientKey, FixedWindowRateLimiter } from '../rate-limit.js';
@@ -47,6 +49,7 @@ const GLOBAL_BUCKET = '*';
 export interface KeyringDeps {
   db: Database;
   config: ServerConfig;
+  store: GitStore;
 }
 
 interface Limiters {
@@ -72,6 +75,11 @@ interface KeyringDocWire {
   folder_uid: string | null;
   updated_at: number;
   added_at: number;
+  /** The person's own labels for the document, in this ring. */
+  tags: string[];
+  /** Plain text of the source's summary and about regions, to search by. */
+  summary: string | null;
+  about: string | null;
   cover: {
     ref_name: string;
     asset_id: string;
@@ -105,6 +113,7 @@ export function keyringsRouter(deps: KeyringDeps): Hono {
   r.delete('/keyrings/self', async (c) => deleteKeyring(c, deps));
   r.post('/keyrings/self/rotate', async (c) => rotateKeyring(c, deps));
   r.put('/keyrings/self/docs/:uid', async (c) => putKeyringDoc(c, deps));
+  r.patch('/keyrings/self/docs/:uid', async (c) => patchKeyringDoc(c, deps));
   r.delete('/keyrings/self/docs/:uid', async (c) => deleteKeyringDoc(c, deps));
   r.post('/keyrings/self/pairings', async (c) => createPairing(c, deps));
   r.post('/pairings/redeem', async (c) => redeemPairing(c, deps, limits));
@@ -152,7 +161,7 @@ export async function safeJson(c: Context): Promise<Record<string, unknown> | nu
  * `docs` seeds the ring from what this browser already holds — the
  * device that creates the keyring is usually the one with the full list.
  */
-async function createKeyring(c: Context, { db, config }: KeyringDeps, limits: Limiters) {
+async function createKeyring(c: Context, { db, config, store }: KeyringDeps, limits: Limiters) {
   // Unauthenticated and it writes rows, so it gets a ceiling too — not
   // for secrecy (there is nothing to guess) but so one client cannot
   // fill the table.
@@ -184,9 +193,9 @@ async function createKeyring(c: Context, { db, config }: KeyringDeps, limits: Li
     if (!inviteMatchesDoc(db, seed.doc_uid, seed.invite_token)) continue;
     db.prepare(
       `INSERT OR REPLACE INTO keyring_docs
-         (keyring_token, doc_uid, invite_token, title, added_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    ).run(token, seed.doc_uid, seed.invite_token, seed.title, now);
+         (keyring_token, doc_uid, invite_token, title, added_at, tags)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(token, seed.doc_uid, seed.invite_token, seed.title, now, storedTags(seed.tags ?? []));
   }
 
   c.header('Cache-Control', 'no-store');
@@ -197,7 +206,7 @@ async function createKeyring(c: Context, { db, config }: KeyringDeps, limits: Li
       display_name: identity.displayName,
       display_name_set_at: nameSetAt,
       label,
-      docs: listKeyringDocs(db, token),
+      docs: listKeyringDocs(db, store, token),
     },
     201,
   );
@@ -205,7 +214,7 @@ async function createKeyring(c: Context, { db, config }: KeyringDeps, limits: Li
 
 // --- GET /api/keyrings/self ------------------------------------------
 
-async function readKeyring(c: Context, { db, config }: KeyringDeps) {
+async function readKeyring(c: Context, { db, config, store }: KeyringDeps) {
   const ring = readKeyringRow(db, c);
   if (!ring) return c.json({ error: 'not-found' }, 404);
   touchKeyringIfStale(db, ring);
@@ -219,7 +228,7 @@ async function readKeyring(c: Context, { db, config }: KeyringDeps) {
     // So the client can say how long an unused ring lasts without
     // hardcoding a number that a deployment is free to change.
     idle_ttl_ms: config.keyringIdleTtlMs,
-    docs: listKeyringDocs(db, ring.token),
+    docs: listKeyringDocs(db, store, ring.token),
   });
 }
 
@@ -378,13 +387,38 @@ async function putKeyringDoc(c: Context, { db }: KeyringDeps) {
   const keep = kind !== 'admin' && !!held && inviteKind(db, docUid, held.invite_token) === 'admin';
 
   const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) || null : null;
+  // Absent leaves the ring's tags alone: a visit pushes the link, not what this device last knew of them.
+  const tags = 'tags' in body ? parseTags(body.tags) : undefined;
+  if (tags === null) return c.json({ error: 'invalid-tags' }, 400);
   const stored = keep && held ? held.invite_token : inviteToken;
-  if (upsertKeyringDoc(db, ring.token, docUid, stored, title) === 'full') {
+  if (upsertKeyringDoc(db, ring.token, docUid, stored, title, tags) === 'full') {
     return c.json({ error: 'keyring-full' }, 409);
   }
   revokeUncoveredAgentInvites(db, ring.token, docUid);
 
   return c.json({ ok: true }, 200);
+}
+
+// --- PATCH /api/keyrings/self/docs/:uid ------------------------------
+
+/** Set a document's tags in this ring. The list replaces the one held. */
+async function patchKeyringDoc(c: Context, { db }: KeyringDeps) {
+  const ring = readKeyringRow(db, c);
+  if (!ring) return c.json({ error: 'not-found' }, 404);
+  const docUid = c.req.param('uid');
+  if (!docUid) return c.json({ error: 'not-found' }, 404);
+
+  const body = await safeJson(c);
+  if (!body || !('tags' in body)) return c.json({ error: 'invalid-body' }, 400);
+  const tags = parseTags(body.tags);
+  if (tags === null) return c.json({ error: 'invalid-tags' }, 400);
+
+  const res = db
+    .prepare('UPDATE keyring_docs SET tags = ? WHERE keyring_token = ? AND doc_uid = ?')
+    .run(storedTags(tags), ring.token, docUid);
+  if (res.changes === 0) return c.json({ error: 'not-found' }, 404);
+  touch(db, ring.token);
+  return c.json({ tags });
 }
 
 // --- DELETE /api/keyrings/self/docs/:uid -----------------------------
@@ -461,7 +495,7 @@ async function createPairing(c: Context, { db, config }: KeyringDeps) {
  * the degraded state is "pairing is unavailable for a few minutes", not
  * "locked out".
  */
-async function redeemPairing(c: Context, { db, config }: KeyringDeps, limits: Limiters) {
+async function redeemPairing(c: Context, { db, config, store }: KeyringDeps, limits: Limiters) {
   const who = clientKey(c, config.trustedProxyHops);
   const perClient = limits.redeemPerClient.check(who);
   if (!perClient.allowed) return tooManyRequests(c, perClient.retryAfterSec, 'too-many-attempts');
@@ -512,11 +546,48 @@ async function redeemPairing(c: Context, { db, config }: KeyringDeps, limits: Li
     display_name: ring.display_name,
     display_name_set_at: ring.display_name_set_at ?? null,
     label: ring.label,
-    docs: listKeyringDocs(db, ring.token),
+    docs: listKeyringDocs(db, store, ring.token),
   });
 }
 
 // --- helpers ---------------------------------------------------------
+
+const MAX_TAGS = 20;
+const MAX_TAG_LENGTH = 40;
+
+/**
+ * Tags as given, trimmed, inner whitespace collapsed, and without a repeat
+ * that differs only in case. Null when it is not a list of short strings.
+ */
+export function parseTags(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string') return null;
+    const tag = entry.trim().replace(/\s+/g, ' ');
+    if (!tag) continue;
+    if (tag.length > MAX_TAG_LENGTH) return null;
+    const key = tag.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+  }
+  return out.length > MAX_TAGS ? null : out;
+}
+
+function storedTags(tags: readonly string[]): string | null {
+  return tags.length ? JSON.stringify(tags) : null;
+}
+
+function readTags(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    return parseTags(JSON.parse(raw)) ?? [];
+  } catch {
+    return [];
+  }
+}
 
 /** Longest label accepted; it is a tab name, not a description. */
 const MAX_LABEL_LENGTH = 60;
@@ -586,10 +657,10 @@ function sweepIdleKeyrings(db: Database, idleTtlMs: number): void {
  * tables exist), which makes the inner join the thing that keeps a
  * keyring honest.
  */
-function listKeyringDocs(db: Database, keyringToken: string): KeyringDocWire[] {
+function listKeyringDocs(db: Database, store: GitStore, keyringToken: string): KeyringDocWire[] {
   const rows = db
     .prepare(
-      `SELECT kd.doc_uid, kd.invite_token, kd.title, kd.added_at,
+      `SELECT kd.doc_uid, kd.invite_token, kd.title, kd.added_at, kd.tags,
               d.format, d.updated_at, d.folder_uid, gate.password_hash, d.cover_ref,
               i.role AS role,
               da.ref_name AS cover_ref_name, da.asset_id AS cover_asset_id,
@@ -614,6 +685,7 @@ function listKeyringDocs(db: Database, keyringToken: string): KeyringDocWire[] {
     invite_token: string;
     title: string | null;
     added_at: number;
+    tags: string | null;
     format: DocumentFormat;
     updated_at: number;
     folder_uid: string | null;
@@ -628,6 +700,11 @@ function listKeyringDocs(db: Database, keyringToken: string): KeyringDocWire[] {
     thumbnail_mime: string | null;
   }>;
 
+  const texts = docMetaTexts(
+    db,
+    store,
+    rows.map((row) => ({ uid: row.doc_uid, format: row.format })),
+  );
   return rows.map((row) => ({
     doc_uid: row.doc_uid,
     invite_token: row.invite_token,
@@ -641,6 +718,9 @@ function listKeyringDocs(db: Database, keyringToken: string): KeyringDocWire[] {
     folder_uid: row.folder_uid,
     updated_at: row.updated_at,
     added_at: row.added_at,
+    tags: readTags(row.tags),
+    summary: texts.get(row.doc_uid)?.summary ?? null,
+    about: texts.get(row.doc_uid)?.about ?? null,
     cover:
       row.cover_ref_name && row.cover_asset_id
         ? {
@@ -670,6 +750,8 @@ export function upsertKeyringDoc(
   docUid: string,
   inviteToken: string,
   title: string | null,
+  /** Replaces the ring's tags; undefined keeps them. */
+  tags?: readonly string[],
 ): 'ok' | 'full' {
   const existing = db
     .prepare('SELECT 1 FROM keyring_docs WHERE keyring_token = ? AND doc_uid = ?')
@@ -681,12 +763,13 @@ export function upsertKeyringDoc(
     if (n >= MAX_KEYRING_DOCS) return 'full';
   }
   db.prepare(
-    `INSERT INTO keyring_docs (keyring_token, doc_uid, invite_token, title, added_at)
-     VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO keyring_docs (keyring_token, doc_uid, invite_token, title, added_at, tags)
+     VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(keyring_token, doc_uid)
        DO UPDATE SET invite_token = excluded.invite_token,
-                     title = COALESCE(excluded.title, keyring_docs.title)`,
-  ).run(ringToken, docUid, inviteToken, title, Date.now());
+                     title = COALESCE(excluded.title, keyring_docs.title),
+                     tags = CASE WHEN ? THEN excluded.tags ELSE keyring_docs.tags END`,
+  ).run(ringToken, docUid, inviteToken, title, Date.now(), storedTags(tags ?? []), tags ? 1 : 0);
   touch(db, ringToken);
   return 'ok';
 }
@@ -708,11 +791,16 @@ function inviteMatchesDoc(db: Database, docUid: string, inviteToken: string): bo
   return kind !== null && kind !== 'group';
 }
 
-function parseDocSeeds(
-  v: unknown,
-): Array<{ doc_uid: string; invite_token: string; title: string | null }> {
+interface DocSeed {
+  doc_uid: string;
+  invite_token: string;
+  title: string | null;
+  tags: string[] | null;
+}
+
+function parseDocSeeds(v: unknown): DocSeed[] {
   if (!Array.isArray(v)) return [];
-  const out: Array<{ doc_uid: string; invite_token: string; title: string | null }> = [];
+  const out: DocSeed[] = [];
   for (const entry of v) {
     if (!entry || typeof entry !== 'object') continue;
     const e = entry as Record<string, unknown>;
@@ -722,6 +810,7 @@ function parseDocSeeds(
       doc_uid: e.doc_uid,
       invite_token: e.invite_token,
       title: typeof e.title === 'string' ? e.title.trim().slice(0, 200) || null : null,
+      tags: parseTags(e.tags),
     });
   }
   return out;

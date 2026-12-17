@@ -7,6 +7,7 @@ import nodeFs, {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -257,6 +258,16 @@ export class GitStore {
 
   read(doc: DocLocator): string {
     return readFileSync(this.filepath(doc), 'utf8');
+  }
+
+  /** Changes whenever the source does, without reading it; null with no source yet. */
+  sourceStamp(doc: DocLocator): string | null {
+    try {
+      const st = statSync(this.filepath(doc));
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
   }
 
   async write(

@@ -28,6 +28,7 @@ import {
   fetchKeyring,
   type KeyringSeed,
   type KeyringWire,
+  patchKeyringDocTags,
   putKeyringDoc,
   redeemKeyringPairing,
   renameKeyring,
@@ -54,6 +55,7 @@ import {
   loadRecentDocs,
   mergeKeyringDocs,
   type RecentDoc,
+  setRecentDocTags,
   setRingMembership,
 } from './recent-docs.js';
 
@@ -314,7 +316,14 @@ export async function connectKeyring(label: string | null = null): Promise<Keyri
     ? []
     : loadRecentDocs().flatMap((doc) =>
         doc.invite_token
-          ? [{ doc_uid: doc.uid, invite_token: doc.invite_token, title: doc.title }]
+          ? [
+              {
+                doc_uid: doc.uid,
+                invite_token: doc.invite_token,
+                title: doc.title,
+                ...(doc.tags?.length ? { tags: doc.tags } : {}),
+              },
+            ]
           : [],
       );
   const wire = await createKeyringRequest(
@@ -599,16 +608,21 @@ export function pushDoc(
   title?: string,
   opts: { into?: readonly Keyring[] } = {},
 ): void {
-  const holding = keyringsOf(uid);
+  const docs = loadRecentDocs();
+  const holding = keyringsOf(uid, docs);
+  const tags = docs.find((doc) => doc.uid === uid)?.tags ?? [];
   const filing = filingKeyring();
   const targets = opts.into ?? (holding.length ? holding : filing ? [filing] : []);
   // A pull on the wire predates the PUT and would take a new ring's membership away.
   if (targets.some((ring) => !holding.some((h) => h.id === ring.id))) pullRequestGeneration++;
   for (const ring of targets) {
+    const joining = !holding.some((h) => h.id === ring.id);
     setRingMembership([uid], ring.id, true);
     void putKeyringDoc(ring.token, uid, {
       invite_token: inviteToken,
       ...(title ? { title } : {}),
+      // Only into a ring that lacks it: a ring holding it may know newer tags than this device.
+      ...(joining && tags.length ? { tags } : {}),
     }).catch((err) => {
       if (isNotFound(err)) return;
       // Full, most likely: the ring does not hold it after all.
@@ -636,6 +650,7 @@ export interface FilableDoc {
   uid: string;
   invite_token: string;
   title?: string;
+  tags?: readonly string[];
 }
 
 /** Put documents in a ring by hand. Throws, unlike `pushDoc`. */
@@ -648,9 +663,29 @@ export async function addDocsToKeyring(docs: readonly FilableDoc[], ringId: stri
     await putKeyringDoc(ring.token, doc.uid, {
       invite_token: doc.invite_token,
       ...(doc.title ? { title: doc.title } : {}),
+      ...(doc.tags?.length ? { tags: [...doc.tags] } : {}),
     });
     setRingMembership([doc.uid], ring.id, true);
   }
+}
+
+/**
+ * Set a document's tags here and in every ring holding it, so each device
+ * pulls the same list. Throws, since someone typed them.
+ */
+export async function setDocTags(uid: string, tags: readonly string[]): Promise<void> {
+  // A pull already on the wire predates this and would undo it.
+  pullRequestGeneration++;
+  setRecentDocTags(uid, tags);
+  const failures: unknown[] = [];
+  for (const ring of keyringsOf(uid)) {
+    try {
+      await patchKeyringDocTags(ring.token, uid, tags);
+    } catch (err) {
+      if (!isNotFound(err)) failures.push(err);
+    }
+  }
+  if (failures.length) throw failures[0];
 }
 
 /** Take documents out of one ring. They stay on this device, and in any other ring. */
