@@ -57,6 +57,7 @@ import {
   type RecentDoc,
   setRecentDocTags,
   setRingMembership,
+  unionTags,
 } from './recent-docs.js';
 
 export interface Keyring {
@@ -91,6 +92,8 @@ const MISSES_KEY = 'marginalia.keyring.misses';
 /** A miss is believed this long; a document can join a ring meanwhile. */
 const MISS_TTL_MS = 10 * 60 * 1000;
 let pullRequestGeneration = 0;
+/** The latest tag write per document, for the next one to wait on. */
+const tagWrites = new Map<string, Promise<void>>();
 /** The ring whose name is in use, for a rename to reach. */
 let scopedRingId: string | null = null;
 /** What the page last scoped to (a document, or null for the home page), to re-scope when rings change. */
@@ -478,6 +481,7 @@ export async function pullKeyring(): Promise<KeyringPull> {
 
   const pull: KeyringPull = { docs: null, dropped: [], idleTtlMs: null, complete: true };
   const present = new Set<string>();
+  const tagsOf = tagsAcrossRings(results);
   for (const { ring, wire, err } of results) {
     const current = findKeyring(ring.id);
     if (!current || current.token !== ring.token) {
@@ -487,7 +491,7 @@ export async function pullKeyring(): Promise<KeyringPull> {
     if (wire) {
       adoptRing(current, wire);
       for (const entry of wire.docs) present.add(entry.doc_uid);
-      pull.docs = mergeKeyringDocs(wire.docs, current.id, { acknowledgeRemovals: false });
+      pull.docs = mergeKeyringDocs(wire.docs, current.id, { acknowledgeRemovals: false, tagsOf });
       pull.idleTtlMs = wire.idle_ttl_ms ?? pull.idleTtlMs;
     } else if (isNotFound(err)) {
       // Drop a dead token rather than retrying it on every page load.
@@ -503,6 +507,31 @@ export async function pullKeyring(): Promise<KeyringPull> {
     localStorage.setItem(DROPPED_KEY, JSON.stringify([...readDropped(), ...pull.dropped]));
   }
   return pull;
+}
+
+/**
+ * Each document's tags in every ring that answered, joined. A document
+ * also in a ring that did not answer keeps what this browser knew too.
+ */
+function tagsAcrossRings(
+  results: ReadonlyArray<{ ring: Keyring; wire: KeyringWire | null }>,
+): (uid: string) => string[] | undefined {
+  const answered = new Set(results.flatMap(({ ring, wire }) => (wire ? [ring.id] : [])));
+  const byUid = new Map<string, string[]>();
+  for (const { wire } of results) {
+    for (const entry of wire?.docs ?? []) {
+      if (entry.tags === undefined) continue;
+      byUid.set(entry.doc_uid, unionTags(byUid.get(entry.doc_uid) ?? [], entry.tags));
+    }
+  }
+  const local = new Map(loadRecentDocs().map((doc) => [doc.uid, doc]));
+  return (uid) => {
+    const tags = byUid.get(uid);
+    if (!tags) return undefined;
+    const doc = local.get(uid);
+    const unheard = doc?.rings?.some((id) => !answered.has(id));
+    return unheard ? unionTags(tags, doc?.tags ?? []) : tags;
+  };
 }
 
 /** Rings a pull found gone since the home page last asked, by label. */
@@ -673,19 +702,29 @@ export async function addDocsToKeyring(docs: readonly FilableDoc[], ringId: stri
  * Set a document's tags here and in every ring holding it, so each device
  * pulls the same list. Throws, since someone typed them.
  */
-export async function setDocTags(uid: string, tags: readonly string[]): Promise<void> {
+export function setDocTags(uid: string, tags: readonly string[]): Promise<void> {
   // A pull already on the wire predates this and would undo it.
   pullRequestGeneration++;
   setRecentDocTags(uid, tags);
-  const failures: unknown[] = [];
-  for (const ring of keyringsOf(uid)) {
-    try {
-      await patchKeyringDocTags(ring.token, uid, tags);
-    } catch (err) {
-      if (!isNotFound(err)) failures.push(err);
+  // One document's writes go out in order, so a quick second edit cannot
+  // be overtaken by the first.
+  const write = (tagWrites.get(uid) ?? Promise.resolve()).then(async () => {
+    const failures: unknown[] = [];
+    for (const ring of keyringsOf(uid)) {
+      try {
+        await patchKeyringDocTags(ring.token, uid, tags);
+      } catch (err) {
+        if (!isNotFound(err)) failures.push(err);
+      }
     }
-  }
-  if (failures.length) throw failures[0];
+    if (failures.length) throw failures[0];
+  });
+  const settled = write.catch(() => {});
+  tagWrites.set(uid, settled);
+  void settled.then(() => {
+    if (tagWrites.get(uid) === settled) tagWrites.delete(uid);
+  });
+  return write;
 }
 
 /** Take documents out of one ring. They stay on this device, and in any other ring. */

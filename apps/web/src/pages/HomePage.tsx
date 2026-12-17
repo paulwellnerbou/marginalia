@@ -32,7 +32,7 @@ import {
   TextField,
   Tooltip,
 } from '@radix-ui/themes';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { Link, useNavigate } from 'react-router-dom';
 import { AppBar } from '../components/AppBar.js';
@@ -40,6 +40,7 @@ import { CopyAccessLinkButton } from '../components/CopyAccessLinkButton.js';
 import { Copyable } from '../components/Copyable.js';
 import { DeviceSyncPanel } from '../components/DeviceSyncPanel.js';
 import { DocTagsEditor } from '../components/DocTagsEditor.js';
+import { FlipGroup } from '../components/FlipGroup.js';
 import { FormatBadge } from '../components/FormatBadge.js';
 import {
   DISPLAY_NAME_REQUIRED,
@@ -66,6 +67,7 @@ import {
   isFiltering,
   loadDocLayout,
   saveDocLayout,
+  searchText,
   searchWords,
   sectionByProject,
   tagKey,
@@ -235,6 +237,18 @@ export function HomePage() {
     if (!nextOpen) setUploadDraft(null);
   }
 
+  // Folded once per change of the list, not on every keystroke.
+  const searchTexts = useMemo(
+    () =>
+      new Map(
+        recent.map((doc) => [
+          doc.uid,
+          searchText(doc, rings.filter((ring) => doc.rings?.includes(ring.id)).map(keyringLabel)),
+        ]),
+      ),
+    [recent, rings],
+  );
+
   const hasDocs = recent.length > 0;
   const several = rings.length > 1;
   const viewRing = rings.find((ring) => ring.id === view) ?? null;
@@ -317,7 +331,7 @@ export function HomePage() {
   // list, and step aside for the cards once there is a list to read.
   const docTools = (
     <Fragment key="tools">
-      <Box mb="4">
+      <Box mb="4" data-flip-key="device-sync">
         <DeviceSyncPanel
           dropped={keyringDropped}
           onDismissDropped={() => setKeyringDropped([])}
@@ -332,31 +346,36 @@ export function HomePage() {
         />
       </Box>
 
-      <Box mb={hasDocs ? '0' : '5'} className="open-by-link">
+      <Box mb={hasDocs ? '0' : '5'} className="open-by-link" data-flip-key="open-by-link">
         <OpenByLink />
       </Box>
     </Fragment>
   );
 
   const projectsOf = (doc: RecentDoc) => rings.filter((ring) => doc.rings?.includes(ring.id));
-  const filter: DocFilter = { words: searchWords(query), tags: tagFilter };
-  const filtering = isFiltering(filter);
   const knownTags = allTags(recent);
+  const knownTagKeys = new Set(knownTags.map(tagKey));
+  // A tag nobody carries any more has no chip to let go of it by.
+  const activeTags = tagFilter.filter((key) => knownTagKeys.has(key));
+  const filter: DocFilter = { words: searchWords(query), tags: activeTags };
+  const filtering = isFiltering(filter);
   const shownTagKeys = new Set(allTags(shown).map(tagKey));
   // The project's own tags, and any chosen in another project so they can be let go of.
   const filterTags = knownTags.filter(
-    (tag) => shownTagKeys.has(tagKey(tag)) || tagFilter.includes(tagKey(tag)),
+    (tag) => shownTagKeys.has(tagKey(tag)) || activeTags.includes(tagKey(tag)),
   );
-  const groups = filterGroups(groupRecentDocs(shown), filter, (doc) =>
-    projectsOf(doc).map(keyringLabel),
+  const groups = filterGroups(
+    groupRecentDocs(shown),
+    filter,
+    (doc) => searchTexts.get(doc.uid) ?? '',
   );
   // Every project at once is read project by project.
   const sectioned = several && shownView === 'all';
 
   function toggleTag(tag: string) {
     const key = tagKey(tag);
-    setTagFilter((current) =>
-      current.includes(key) ? current.filter((k) => k !== key) : [...current, key],
+    setTagFilter(
+      activeTags.includes(key) ? activeTags.filter((k) => k !== key) : [...activeTags, key],
     );
   }
 
@@ -414,7 +433,7 @@ export function HomePage() {
             <MagnifyingGlassIcon />
           </TextField.Slot>
           {query && (
-            <TextField.Slot>
+            <TextField.Slot className="doc-search-clear">
               <IconButton
                 size="1"
                 variant="ghost"
@@ -448,7 +467,15 @@ export function HomePage() {
         </SegmentedControl.Root>
       </Flex>
       {filterTags.length > 0 && (
-        <Flex gap="1" wrap="wrap" align="center" mb="3" role="group" aria-label="Filter by tag">
+        <Flex
+          gap="1"
+          wrap="wrap"
+          align="center"
+          mb="3"
+          role="group"
+          aria-label="Filter by tag"
+          data-flip-key="tag-filter"
+        >
           <Text size="1" color="gray" mr="1">
             Tags
           </Text>
@@ -456,12 +483,19 @@ export function HomePage() {
             <TagButton
               key={tagKey(tag)}
               tag={tag}
-              active={tagFilter.includes(tagKey(tag))}
+              active={activeTags.includes(tagKey(tag))}
+              flipKey={`tag-filter|${tagKey(tag)}`}
               onClick={() => toggleTag(tag)}
             />
           ))}
-          {tagFilter.length > 0 && (
-            <Button size="1" variant="ghost" color="gray" onClick={() => setTagFilter([])}>
+          {activeTags.length > 0 && (
+            <Button
+              size="1"
+              variant="ghost"
+              color="gray"
+              data-flip-key="tag-filter|clear"
+              onClick={() => setTagFilter([])}
+            >
               Clear
             </Button>
           )}
@@ -471,7 +505,7 @@ export function HomePage() {
   );
 
   const projectErrorCallout = projectError && (
-    <Callout.Root key="project-error" color="red" size="1" mb="3">
+    <Callout.Root key="project-error" color="red" size="1" mb="3" data-flip-key="project-error">
       <Callout.Text>{projectError}</Callout.Text>
       <Flex justify="end" mt="1">
         <Button size="1" variant="soft" color="gray" onClick={() => setProjectError(null)}>
@@ -481,7 +515,8 @@ export function HomePage() {
     </Callout.Root>
   );
 
-  function renderGroup({ doc: r, companions }: RecentGroup) {
+  /** `flipKey` tells the animation which item this is, unique across sections. */
+  function renderGroup({ doc: r, companions }: RecentGroup, flipKey: string) {
     const projects = projectsOf(r);
     const removeLabel =
       several && r.rings?.length ? 'Remove here and from its projects' : 'Remove from recent';
@@ -545,8 +580,9 @@ export function HomePage() {
       // Named on the card only where nothing else says which project it is in.
       projects: several && shownView === 'all' && !sectioned ? projects : [],
       actions,
-      tagFilter,
+      tagFilter: activeTags,
       onTagClick: toggleTag,
+      flipKey,
     };
     return layout === 'list' ? (
       <RecentRow key={r.uid} {...props} />
@@ -555,12 +591,21 @@ export function HomePage() {
     );
   }
 
-  function renderGroups(list: readonly RecentGroup[]) {
+  // A card in two projects' sections is two items; the first keeps the plain
+  // key, so it is the one that slides when the view narrows to one project.
+  const placed = new Set<string>();
+  function renderGroups(list: readonly RecentGroup[], section: string | null) {
+    const items = list.map((group) => {
+      const uid = group.doc.uid;
+      const flipKey = placed.has(uid) ? `doc:${uid}@${section}` : `doc:${uid}`;
+      placed.add(uid);
+      return renderGroup(group, flipKey);
+    });
     return layout === 'list' ? (
-      <ul className="doc-list">{list.map(renderGroup)}</ul>
+      <ul className="doc-list">{items}</ul>
     ) : (
       <Grid columns={{ initial: '1', xs: '2', md: '3' }} gap="3">
-        {list.map(renderGroup)}
+        {items}
       </Grid>
     );
   }
@@ -568,7 +613,7 @@ export function HomePage() {
   const docList = !hasDocs ? (
     <EmptyState key="list" onCreate={openFreshUploadDialog} />
   ) : !shown.length ? (
-    <Card key="list" size="2" mb="5">
+    <Card key="list" size="2" mb="5" data-flip-key="empty-project">
       <Text size="2" color="gray" as="p">
         {viewRing
           ? `No documents in “${keyringLabel(viewRing)}” yet. Create one while it is selected, or move documents here from their cards under All projects.`
@@ -576,7 +621,7 @@ export function HomePage() {
       </Text>
     </Card>
   ) : !groups.length ? (
-    <Card key="list" size="2" mb="5">
+    <Card key="list" size="2" mb="5" data-flip-key="no-match">
       <Flex justify="between" align="center" gap="3" wrap="wrap">
         <Text size="2" color="gray">
           {filtering ? 'No documents match.' : 'No documents here.'}
@@ -595,6 +640,7 @@ export function HomePage() {
           key={project?.id ?? 'unfiled'}
           className="doc-section"
           aria-label={project ? keyringLabel(project) : 'Not in a project'}
+          data-flip-key={`section:${project?.id ?? 'unfiled'}`}
         >
           <Flex justify="between" align="baseline" gap="3" mb="2" className="doc-section-head">
             <Heading as="h3" size="3" weight="medium">
@@ -612,13 +658,13 @@ export function HomePage() {
               Show only this
             </Button>
           </Flex>
-          {renderGroups(inSection)}
+          {renderGroups(inSection, project?.id ?? 'unfiled')}
         </section>
       ))}
     </Flex>
   ) : (
     <Box key="list" mb="5">
-      {renderGroups(groups)}
+      {renderGroups(groups, null)}
     </Box>
   );
 
@@ -643,9 +689,11 @@ export function HomePage() {
           )}
         </Flex>
 
-        {hasDocs
-          ? [switcher, toolbar, projectErrorCallout, docList, docTools]
-          : [docTools, docList]}
+        <FlipGroup>
+          {hasDocs
+            ? [switcher, toolbar, projectErrorCallout, docList, docTools]
+            : [docTools, docList]}
+        </FlipGroup>
       </Container>
     </section>
   );
@@ -875,6 +923,7 @@ interface RecentItemProps {
   /** Tag keys the list is filtered by, to show those tags as chosen. */
   tagFilter: readonly string[];
   onTagClick: (tag: string) => void;
+  flipKey: string;
 }
 
 function RecentCard({
@@ -884,11 +933,12 @@ function RecentCard({
   actions,
   tagFilter,
   onTagClick,
+  flipKey,
 }: RecentItemProps) {
   const updatedSinceVisit = doc.updated_at > doc.visited_at;
   const url = openUrlFor(doc);
   return (
-    <Card size="2" className="recent-card">
+    <Card size="2" className="recent-card" data-flip-key={flipKey}>
       {/* Real <a> overlay so the URL appears in the browser's status
           bar on hover and middle/cmd-click open in a new tab. The
           IconButton sits above this overlay via CSS z-index. */}
@@ -910,7 +960,7 @@ function RecentCard({
           <Flex gap="2" mt="2" wrap="wrap" align="center">
             <DocBadges doc={doc} updatedSinceVisit={updatedSinceVisit} projects={projects} />
           </Flex>
-          <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} />
+          <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} flipKey={flipKey} />
           {companions.length > 0 && <Companions doc={doc} companions={companions} />}
           <Text size="1" color="gray" mt="3" as="div" title={formatTimestampLong(doc.visited_at)}>
             Last opened {formatRelative(doc.visited_at)}
@@ -922,10 +972,18 @@ function RecentCard({
 }
 
 /** One line per card in the list layout: the same document, denser. */
-function RecentRow({ doc, companions, projects, actions, tagFilter, onTagClick }: RecentItemProps) {
+function RecentRow({
+  doc,
+  companions,
+  projects,
+  actions,
+  tagFilter,
+  onTagClick,
+  flipKey,
+}: RecentItemProps) {
   const updatedSinceVisit = doc.updated_at > doc.visited_at;
   return (
-    <li className="doc-row recent-card">
+    <li className="doc-row recent-card" data-flip-key={flipKey}>
       <Link to={openUrlFor(doc)} className="recent-card-link" aria-label={`Open ${doc.title}`} />
       <Box className="doc-row-main">
         <Flex align="center" gap="2" wrap="wrap" className="doc-row-head">
@@ -934,7 +992,7 @@ function RecentRow({ doc, companions, projects, actions, tagFilter, onTagClick }
           </Text>
           <DocBadges doc={doc} updatedSinceVisit={updatedSinceVisit} projects={projects} />
         </Flex>
-        <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} />
+        <DocTags doc={doc} tagFilter={tagFilter} onTagClick={onTagClick} flipKey={flipKey} />
         {companions.length > 0 && <Companions doc={doc} companions={companions} />}
       </Box>
       <Text
@@ -991,19 +1049,23 @@ function DocTags({
   doc,
   tagFilter,
   onTagClick,
+  flipKey,
 }: {
   doc: RecentDoc;
   tagFilter: readonly string[];
   onTagClick: (tag: string) => void;
+  /** The item's own key, which the tags' keys extend. */
+  flipKey: string;
 }) {
   if (!doc.tags?.length) return null;
   return (
-    <Flex gap="1" wrap="wrap" mt="2" className="doc-tags" aria-label="Tags">
+    <Flex gap="1" wrap="wrap" mt="2" className="doc-tags" role="group" aria-label="Tags">
       {doc.tags.map((tag) => (
         <TagButton
           key={tag}
           tag={tag}
           active={tagFilter.includes(tagKey(tag))}
+          flipKey={`${flipKey}|tag:${tagKey(tag)}`}
           onClick={() => onTagClick(tag)}
         />
       ))}
@@ -1014,16 +1076,20 @@ function DocTags({
 function TagButton({
   tag,
   active,
+  flipKey,
   onClick,
 }: {
   tag: string;
   active: boolean;
+  flipKey: string;
   onClick: () => void;
 }) {
   return (
     <Badge asChild size="1" variant={active ? 'solid' : 'surface'} radius="full">
       <button
         type="button"
+        data-flip-key={flipKey}
+        data-flip-exit="over"
         className="doc-tag"
         aria-pressed={active}
         title={active ? `Stop filtering by ${tag}` : `Show only documents tagged ${tag}`}

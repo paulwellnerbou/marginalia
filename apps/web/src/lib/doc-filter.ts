@@ -56,25 +56,32 @@ export function isFiltering(filter: DocFilter): boolean {
   return filter.words.length > 0 || filter.tags.length > 0;
 }
 
-/** Whether a document passes; `projectLabels` names the rings it is in. */
-export function docMatches(
-  doc: RecentDoc,
-  filter: DocFilter,
-  projectLabels: readonly string[],
-): boolean {
+/**
+ * What a search looks through, folded once rather than on every
+ * keystroke: summaries and about texts run to pages.
+ */
+export function searchText(doc: RecentDoc, projectLabels: readonly string[]): string {
+  return fold(
+    [doc.title, ...(doc.tags ?? []), ...projectLabels, doc.summary ?? '', doc.about ?? ''].join(
+      '\n',
+    ),
+  );
+}
+
+/**
+ * A word this long is someone pasting an id; a shorter one would turn up
+ * documents whose random id happens to contain it.
+ */
+const MIN_UID_WORD = 6;
+
+/** Whether a document passes, given its `searchText`. */
+export function docMatches(doc: RecentDoc, filter: DocFilter, text: string): boolean {
   if (filter.tags.some((key) => !doc.tags?.some((t) => tagKey(t) === key))) return false;
   if (!filter.words.length) return true;
-  const haystack = fold(
-    [
-      doc.title,
-      doc.uid,
-      ...(doc.tags ?? []),
-      ...projectLabels,
-      doc.summary ?? '',
-      doc.about ?? '',
-    ].join('\n'),
+  const uid = doc.uid.toLocaleLowerCase();
+  return filter.words.every(
+    (word) => text.includes(word) || (word.length >= MIN_UID_WORD && uid.includes(word)),
   );
-  return filter.words.every((word) => haystack.includes(word));
 }
 
 /**
@@ -84,11 +91,11 @@ export function docMatches(
 export function filterGroups(
   groups: readonly RecentGroup[],
   filter: DocFilter,
-  projectLabelsOf: (doc: RecentDoc) => readonly string[],
+  textOf: (doc: RecentDoc) => string,
 ): RecentGroup[] {
   if (!isFiltering(filter)) return [...groups];
   return groups.filter(({ doc, companions }) =>
-    [doc, ...companions].some((d) => docMatches(d, filter, projectLabelsOf(d))),
+    [doc, ...companions].some((d) => docMatches(d, filter, textOf(d))),
   );
 }
 

@@ -6,6 +6,7 @@ import {
   docMatches,
   filterGroups,
   normalizeTags,
+  searchText,
   searchWords,
   sectionByProject,
 } from './doc-filter.js';
@@ -36,13 +37,15 @@ test('tags are tidied the way the server stores them', () => {
 
 test('every word has to be found, ignoring case and accents', () => {
   const d = doc({ title: 'Über den Fluss', summary: 'A quiet story in Frankfurt.' });
-  expect(docMatches(d, { words: searchWords('uber frankfurt'), tags: [] }, [])).toBe(true);
-  expect(docMatches(d, { words: searchWords('uber berlin'), tags: [] }, [])).toBe(false);
+  const text = searchText(d, []);
+  expect(docMatches(d, { words: searchWords('uber frankfurt'), tags: [] }, text)).toBe(true);
+  expect(docMatches(d, { words: searchWords('uber berlin'), tags: [] }, text)).toBe(false);
 });
 
 test('search reaches tags, project names, summary and about', () => {
   const d = doc({ tags: ['Crime'], about: 'Written in Lisbon.' });
-  const match = (q: string) => docMatches(d, { words: searchWords(q), tags: [] }, ['Acme']);
+  const text = searchText(d, ['Acme']);
+  const match = (q: string) => docMatches(d, { words: searchWords(q), tags: [] }, text);
   expect(match('crime')).toBe(true);
   expect(match('acme')).toBe(true);
   expect(match('lisbon')).toBe(true);
@@ -51,9 +54,17 @@ test('search reaches tags, project names, summary and about', () => {
 
 test('a tag filter needs every chosen tag', () => {
   const d = doc({ tags: ['Draft', 'Fiction'] });
-  expect(docMatches(d, { words: [], tags: ['draft'] }, [])).toBe(true);
-  expect(docMatches(d, { words: [], tags: ['draft', 'fiction'] }, [])).toBe(true);
-  expect(docMatches(d, { words: [], tags: ['draft', 'poetry'] }, [])).toBe(false);
+  expect(docMatches(d, { words: [], tags: ['draft'] }, '')).toBe(true);
+  expect(docMatches(d, { words: [], tags: ['draft', 'fiction'] }, '')).toBe(true);
+  expect(docMatches(d, { words: [], tags: ['draft', 'poetry'] }, '')).toBe(false);
+});
+
+test('an id is found by a pasted piece of it, not by a few letters', () => {
+  const d = doc({ uid: 'IKTSnIA682RtiH0uyil1CA', title: 'Notes' });
+  const match = (q: string) =>
+    docMatches(d, { words: searchWords(q), tags: [] }, searchText(d, []));
+  expect(match('iktsnia682')).toBe(true);
+  expect(match('ikt')).toBe(false);
 });
 
 test('a card stays whole when only a document listed on it matches', () => {
@@ -64,9 +75,10 @@ test('a card stays whole when only a document listed on it matches', () => {
     { doc: book, companions: [chapter] },
     { doc: other, companions: [] },
   ];
-  const found = filterGroups(groups, { words: searchWords('outline'), tags: [] }, () => []);
+  const textOf = (d: RecentDoc) => searchText(d, []);
+  const found = filterGroups(groups, { words: searchWords('outline'), tags: [] }, textOf);
   expect(found).toEqual([{ doc: book, companions: [chapter] }]);
-  expect(filterGroups(groups, none, () => [])).toHaveLength(2);
+  expect(filterGroups(groups, none, textOf)).toHaveLength(2);
 });
 
 test('sections follow the projects, then the documents in none, leaving out empty ones', () => {

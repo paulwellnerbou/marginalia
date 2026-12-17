@@ -130,6 +130,17 @@ function withTags(doc: RecentDoc, tags: readonly string[] | undefined): RecentDo
   return tags?.length ? { ...rest, tags: [...tags] } : rest;
 }
 
+/** Both lists' tags, the first's spelling winning when two differ only in case. */
+export function unionTags(a: readonly string[], b: readonly string[]): string[] {
+  const seen = new Set<string>();
+  return [...a, ...b].filter((tag) => {
+    const key = tag.toLocaleLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /** Every tag in use, in the case first seen, alphabetically. */
 export function allTags(docs: readonly RecentDoc[]): string[] {
   const seen = new Map<string, string>();
@@ -246,7 +257,11 @@ export function removeFromRecent(uid: string): void {
 export function mergeKeyringDocs(
   incoming: KeyringDocEntry[],
   ringId?: string,
-  opts: { acknowledgeRemovals?: boolean } = {},
+  opts: {
+    acknowledgeRemovals?: boolean;
+    /** A document's tags across every ring that answered, from a pull of them all. */
+    tagsOf?: (uid: string) => string[] | undefined;
+  } = {},
 ): RecentDoc[] {
   const byUid = new Map(loadRecentDocs().map((d) => [d.uid, d]));
   const incomingUids = new Set(incoming.map((entry) => entry.doc_uid));
@@ -263,9 +278,17 @@ export function mergeKeyringDocs(
     // another device on this card, pointing at a detached asset.
     const cover = entry.cover;
     // An older server says nothing of these, and then this browser's stand.
-    // With several rings holding a document every change is written to all
-    // of them, so whichever is pulled last speaks for the rest.
-    const tags = entry.tags ?? local?.tags;
+    // Every change is written to all rings holding a document, so they only
+    // differ when a write failed or an older client filed it; their union
+    // keeps a tag rather than letting whichever ring came last drop it.
+    const inOtherRings = !!local?.rings?.some((id) => id !== ringId);
+    const tags =
+      opts.tagsOf?.(entry.doc_uid) ??
+      (entry.tags === undefined
+        ? local?.tags
+        : inOtherRings
+          ? unionTags(entry.tags, local?.tags ?? [])
+          : entry.tags);
     const summary = entry.summary !== undefined ? entry.summary : (local?.summary ?? null);
     const about = entry.about !== undefined ? entry.about : (local?.about ?? null);
     const merged: RecentDoc = {

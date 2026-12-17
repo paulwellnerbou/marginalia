@@ -750,3 +750,114 @@ test('a token another tab on an older version writes is taken in and announced',
   expect(localStorage.getItem('marginalia.keyring')).toBeNull();
   unsubscribe();
 });
+
+function taggedDoc(uid: string, tags: string[] | undefined) {
+  return {
+    doc_uid: uid,
+    invite_token: `inv-${uid}`,
+    title: uid,
+    role: 'admin',
+    format: 'markdown',
+    password_protected: false,
+    updated_at: 1,
+    added_at: 1,
+    cover: null,
+    ...(tags ? { tags } : {}),
+  };
+}
+
+/** Answer each ring's pull by its token. */
+function stubTaggedRings(docsByToken: Record<string, unknown[]>): string[] {
+  const seen: string[] = [];
+  (globalThis as { fetch?: unknown }).fetch = (url: string, init?: RequestInit) => {
+    const token = new Headers(init?.headers).get('x-marginalia-keyring') ?? '';
+    seen.push(`${init?.method ?? 'GET'} ${url} ${token}`);
+    const docs = docsByToken[token];
+    return Promise.resolve(
+      docs
+        ? new Response(
+            JSON.stringify({ client_id: 'aaaaaaaaaaaaaaaaaaaa', display_name: 'P', docs }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        : new Response(JSON.stringify({ error: 'boom' }), { status: 500 }),
+    );
+  };
+  return seen;
+}
+
+function storeTaggedRings(): void {
+  localStorage.setItem(
+    'marginalia.keyrings',
+    JSON.stringify([
+      { id: 'ring-a', token: 'tok-a', label: 'A' },
+      { id: 'ring-b', token: 'tok-b', label: 'B' },
+    ]),
+  );
+}
+
+test('a document in two rings keeps the tags either of them has', async () => {
+  const { pullKeyring } = await import('./keyring.js');
+  const { loadRecentDocs } = await import('./recent-docs.js');
+  storeTaggedRings();
+  // Ring b got it from a client that knew nothing of tags; pulled last.
+  stubTaggedRings({ 'tok-a': [taggedDoc('d1', ['draft'])], 'tok-b': [taggedDoc('d1', [])] });
+  await pullKeyring();
+  expect(loadRecentDocs()[0]?.tags).toEqual(['draft']);
+});
+
+test('a tag removed on another device stays removed', async () => {
+  const { pullKeyring } = await import('./keyring.js');
+  const { loadRecentDocs } = await import('./recent-docs.js');
+  storeTaggedRings();
+  stubTaggedRings({
+    'tok-a': [taggedDoc('d1', ['draft', 'old'])],
+    'tok-b': [taggedDoc('d1', ['draft', 'old'])],
+  });
+  await pullKeyring();
+  stubTaggedRings({ 'tok-a': [taggedDoc('d1', ['draft'])], 'tok-b': [taggedDoc('d1', ['draft'])] });
+  await pullKeyring();
+  expect(loadRecentDocs()[0]?.tags).toEqual(['draft']);
+});
+
+test('a ring that did not answer cannot take tags away', async () => {
+  const { pullKeyring } = await import('./keyring.js');
+  const { loadRecentDocs } = await import('./recent-docs.js');
+  storeTaggedRings();
+  stubTaggedRings({ 'tok-a': [taggedDoc('d1', ['draft'])], 'tok-b': [taggedDoc('d1', ['kept'])] });
+  await pullKeyring();
+  stubTaggedRings({ 'tok-a': [taggedDoc('d1', ['draft'])] });
+  await pullKeyring();
+  expect(loadRecentDocs()[0]?.tags).toEqual(['draft', 'kept']);
+});
+
+test('quick tag edits reach every ring in the order they were made', async () => {
+  const { pullKeyring, setDocTags } = await import('./keyring.js');
+  storeTaggedRings();
+  stubTaggedRings({ 'tok-a': [taggedDoc('d1', [])], 'tok-b': [taggedDoc('d1', [])] });
+  await pullKeyring();
+
+  const order: string[] = [];
+  const pending: Array<() => void> = [];
+  (globalThis as { fetch?: unknown }).fetch = (_url: string, init?: RequestInit) => {
+    const token = new Headers(init?.headers).get('x-marginalia-keyring');
+    const body = JSON.parse(String(init?.body)) as { tags: string[] };
+    return new Promise<Response>((resolve) => {
+      pending.push(() => {
+        order.push(`${token}:${body.tags.join(',')}`);
+        resolve(new Response(JSON.stringify(body), { status: 200 }));
+      });
+    });
+  };
+  const first = setDocTags('d1', ['x']);
+  const second = setDocTags('d1', ['x', 'y']);
+  // Answer whatever is waiting, newest first, until both edits are done.
+  let done = false;
+  void Promise.all([first, second]).then(() => {
+    done = true;
+  });
+  while (!done) {
+    await new Promise((r) => setTimeout(r, 0));
+    pending.pop()?.();
+  }
+  expect(order).toEqual(['tok-a:x', 'tok-b:x', 'tok-a:x,y', 'tok-b:x,y']);
+});
