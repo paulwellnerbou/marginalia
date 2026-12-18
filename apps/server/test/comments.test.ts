@@ -4128,6 +4128,31 @@ describe('threads API', () => {
       ]);
     });
 
+    test('looks answers up by the threads on the page, not by walking the document', async () => {
+      const uid = await newDoc('# Title\n');
+      const blockId = await firstBlockId(uid);
+      const commentId = await seedComment(uid, blockId);
+      await propose(uid, ALICE, blockId, '# Fixed', commentId);
+
+      const prepare = spyOn(app.db, 'prepare');
+      let queries: string[];
+      try {
+        await threadsOf(uid);
+        queries = prepare.mock.calls
+          .map(([sql]) => sql)
+          .filter((sql) => sql.includes('a.answered_comment_id IN ('));
+      } finally {
+        prepare.mockRestore();
+      }
+      expect(queries).toHaveLength(1);
+
+      const params = new Array(queries[0]!.split('?').length - 1).fill('');
+      const plan = app.db.prepare(`EXPLAIN QUERY PLAN ${queries[0]}`).all(...params) as Array<{
+        detail: string;
+      }>;
+      expect(plan[0]!.detail).toContain('idx_proposal_answers_answered');
+    });
+
     test('accepting resolves every comment the proposal answers', async () => {
       const uid = await newDoc('# Title\n');
       const blockId = await firstBlockId(uid);
