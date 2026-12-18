@@ -42,6 +42,12 @@ const PAIRING_MIN_SIMILARITY = 0.3;
  *  overlap ratio, because the half that kept its sentence is often mostly new
  *  text, and common words alone match just as often by chance. */
 const SPLIT_MIN_SHARED_RUN = 5;
+/** Tokens two lines must share verbatim at their start or end to pair despite
+ *  too little overlap: a paragraph that kept its opening sentence is still an
+ *  edit of that paragraph. Most have to be words, or list markers and table
+ *  pipes alone would pair unrelated lines. */
+const EDGE_MIN_SHARED_TOKENS = 5;
+const EDGE_MIN_SHARED_WORDS = 4;
 
 export function diffLines(before: string, after: string): DiffLine[] {
   const a = before.split('\n');
@@ -91,10 +97,15 @@ function annotateInlineDiffs(lines: DiffLine[]): void {
     }
 
     for (const group of growPairs(removes, adds, pairLines(removes, adds))) {
-      const inline = diffInline(
-        group.removes.map((line) => line.text).join('\n'),
-        group.adds.map((line) => line.text).join('\n'),
-      );
+      const before = group.removes.map((line) => line.text).join('\n');
+      const after = group.adds.map((line) => line.text).join('\n');
+      // A pair held together only by a shared start or end has too little else
+      // in common for a word diff to find more than coincidental matches.
+      const grown = group.removes.length > 1 || group.adds.length > 1;
+      const inline =
+        grown || similarity(tokenBag(before), tokenBag(after)) >= PAIRING_MIN_SIMILARITY
+          ? diffInline(before, after)
+          : diffInlineByEdges(before, after);
       assignSegments(group.removes, inline.before);
       assignSegments(group.adds, inline.after);
     }
@@ -130,10 +141,7 @@ function pairLines(removes: DiffLine[], adds: DiffLine[]): Array<[DiffLine, Diff
 
   const removeTokens = removes.map((line) => tokenBag(line.text));
   const addTokens = adds.map((line) => tokenBag(line.text));
-  const pairScore = (i: number, j: number): number => {
-    const sim = similarity(removeTokens[i]!, addTokens[j]!);
-    return sim >= PAIRING_MIN_SIMILARITY ? sim : Number.NEGATIVE_INFINITY;
-  };
+  const pairScore = (i: number, j: number): number => rewriteScore(removeTokens[i]!, addTokens[j]!);
 
   // best[i][j] = highest total similarity reachable from removes[i..]/adds[j..].
   const best: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
@@ -246,24 +254,47 @@ function assignSegments(lines: DiffLine[], segments: DiffSegment[]): void {
 }
 
 interface TokenBag {
+  tokens: string[];
   counts: Map<string, number>;
   size: number;
 }
 
 function tokenBag(text: string): TokenBag {
+  const tokens = runTokens(text);
   const counts = new Map<string, number>();
-  let size = 0;
-  for (const token of tokenizeInline(text)) {
-    if (!token.trim()) continue;
-    counts.set(token, (counts.get(token) ?? 0) + 1);
-    size++;
-  }
-  return { counts, size };
+  for (const token of tokens) counts.set(token, (counts.get(token) ?? 0) + 1);
+  return { tokens, counts, size: tokens.length };
 }
 
 /** Whether two lines share enough tokens to read as a rewrite of each other. */
 function isRewriteOf(remove: DiffLine, add: DiffLine): boolean {
-  return similarity(tokenBag(remove.text), tokenBag(add.text)) >= PAIRING_MIN_SIMILARITY;
+  return rewriteScore(tokenBag(remove.text), tokenBag(add.text)) > Number.NEGATIVE_INFINITY;
+}
+
+/** Token overlap of two lines that read as a rewrite, -Infinity otherwise. */
+function rewriteScore(a: TokenBag, b: TokenBag): number {
+  const sim = similarity(a, b);
+  return sim >= PAIRING_MIN_SIMILARITY || sharesEdge(a.tokens, b.tokens)
+    ? sim
+    : Number.NEGATIVE_INFINITY;
+}
+
+function sharesEdge(a: string[], b: string[]): boolean {
+  const { prefix, suffix } = sharedEdges(a, b);
+  const isLongEnough = (edge: string[]) =>
+    edge.length >= EDGE_MIN_SHARED_TOKENS &&
+    edge.filter((token) => /[\p{L}\p{N}]/u.test(token)).length >= EDGE_MIN_SHARED_WORDS;
+  return isLongEnough(a.slice(0, prefix)) || isLongEnough(a.slice(a.length - suffix));
+}
+
+/** How many tokens two lists share at the start and, past those, at the end. */
+function sharedEdges(a: string[], b: string[]): { prefix: number; suffix: number } {
+  const max = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < max && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < max - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  return { prefix, suffix };
 }
 
 /** Sørensen–Dice over the two token multisets: 1 for equal, 0 for disjoint. */
@@ -325,39 +356,22 @@ function diffInline(
   return { before: beforeSegments, after: afterSegments };
 }
 
-/** Coarse stand-in for a line too long to word-diff: keep the shared ends and
- *  mark everything between them as changed. */
+/** Coarse stand-in where a word diff is too slow or would only match stray
+ *  words: keep the shared ends and mark everything between them as changed. */
 function diffInlineByEdges(
   before: string,
   after: string,
 ): { before: DiffSegment[]; after: DiffSegment[] } {
-  let prefix = 0;
-  const maxPrefix = Math.min(before.length, after.length);
-  while (prefix < maxPrefix && before[prefix] === after[prefix]) prefix++;
-
-  let beforeSuffix = before.length;
-  let afterSuffix = after.length;
-  while (
-    beforeSuffix > prefix &&
-    afterSuffix > prefix &&
-    before[beforeSuffix - 1] === after[afterSuffix - 1]
-  ) {
-    beforeSuffix--;
-    afterSuffix--;
-  }
-
-  return {
-    before: compactSegments([
-      { changed: false, text: before.slice(0, prefix) },
-      { changed: true, text: before.slice(prefix, beforeSuffix) },
-      { changed: false, text: before.slice(beforeSuffix) },
-    ]),
-    after: compactSegments([
-      { changed: false, text: after.slice(0, prefix) },
-      { changed: true, text: after.slice(prefix, afterSuffix) },
-      { changed: false, text: after.slice(afterSuffix) },
-    ]),
-  };
+  const a = tokenizeInline(before);
+  const b = tokenizeInline(after);
+  const { prefix, suffix } = sharedEdges(a, b);
+  const toSegments = (tokens: string[]) =>
+    compactSegments([
+      { changed: false, text: tokens.slice(0, prefix).join('') },
+      { changed: true, text: tokens.slice(prefix, tokens.length - suffix).join('') },
+      { changed: false, text: tokens.slice(tokens.length - suffix).join('') },
+    ]);
+  return { before: toSegments(a), after: toSegments(b) };
 }
 
 function pushSegment(segments: DiffSegment[], changed: boolean, text: string): void {
