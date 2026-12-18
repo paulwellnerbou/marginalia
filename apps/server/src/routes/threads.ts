@@ -3111,6 +3111,10 @@ function loadAnswersByThread(
   // listThreads page that is the same set either way, but the
   // single-thread handlers ask about exactly one id and shouldn't pay
   // for a document-wide scan.
+  //
+  // CROSS JOIN fixes the loop order: left to itself SQLite walks every
+  // comment of the document and probes for every id in the batch on each,
+  // which blocks the server for seconds once there are thousands of both.
   for (let i = 0; i < threadIds.length; i += ID_QUERY_BATCH) {
     const batch = threadIds.slice(i, i + ID_QUERY_BATCH);
     const placeholders = batch.map(() => '?').join(',');
@@ -3118,7 +3122,7 @@ function loadAnswersByThread(
       .prepare(
         `SELECT a.proposal_comment_id, a.answered_comment_id
            FROM comments_edit_proposal_answers a
-           JOIN comments c ON c.id = a.proposal_comment_id
+           CROSS JOIN comments c ON c.id = a.proposal_comment_id
           WHERE c.doc_uid = ?
             AND c.deleted_at IS NULL
             AND (c.is_hidden = 0 OR c.author_client_id = ?)
