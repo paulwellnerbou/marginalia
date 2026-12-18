@@ -83,18 +83,22 @@ export async function mergeThreeWay(sides: ThreeWaySides): Promise<ThreeWayMerge
   // and take it off again.
   const padded = needsTerminator(sides);
   const merged = await runMergeFile(padded ? terminate(sides) : sides);
-  return padded ? stripInventedTerminator(merged) : merged;
+  return padded ? stripInventedTerminator(merged, sides) : merged;
 }
 
 async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
-  const dir = mkdtempSync(join(tmpdir(), 'marginalia-merge-'));
+  const nul = nulStandIn(sides);
+  const hide = (text: string) => (nul ? text.replaceAll('\0', nul) : text);
+  const restore = (text: string) => (nul ? text.replaceAll(nul, '\0') : text);
+  let dir: string | null = null;
   try {
+    dir = mkdtempSync(join(tmpdir(), 'marginalia-merge-'));
     const currentPath = join(dir, 'current');
     const basePath = join(dir, 'base');
     const proposedPath = join(dir, 'proposed');
-    writeFileSync(currentPath, sides.current);
-    writeFileSync(basePath, sides.base);
-    writeFileSync(proposedPath, sides.proposed);
+    writeFileSync(currentPath, hide(sides.current));
+    writeFileSync(basePath, hide(sides.base));
+    writeFileSync(proposedPath, hide(sides.proposed));
     const { stdout } = await execFileAsync(
       'git',
       [
@@ -114,11 +118,9 @@ async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
       ],
       { encoding: 'utf8', maxBuffer: 50 * 1024 * 1024 },
     );
-    // A clean exit means git merged everything; markers left in the
-    // output came in with the inputs, and passing those through would
-    // hand a caller text it will read back as a conflict forever.
-    if (stdout.includes(OPEN_MARKER)) return conflictResult(stdout);
-    return { ok: true, text: stdout };
+    // A clean exit means git merged everything; anything in the output
+    // that looks like a marker is the document's own text.
+    return { ok: true, text: restore(stdout) };
   } catch (err) {
     // merge-file exits with the number of conflicts, capped at 127; a
     // negative status (255 here) or a non-numeric code means it failed
@@ -126,7 +128,7 @@ async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
     const code = (err as { code?: string | number }).code;
     if (typeof code === 'number' && code >= 1 && code <= 127) {
       const stdout = (err as { stdout?: string }).stdout;
-      if (typeof stdout === 'string') return conflictResult(stdout);
+      if (typeof stdout === 'string') return conflictResult(restore(stdout));
       return { ok: false, reason: 'conflict', marked: '', segments: [] };
     }
     if (!warnedMergeToolUnavailable) {
@@ -134,14 +136,28 @@ async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
       // Message only — a spawn failure's stack points at node internals
       // and buries the one line that says what to fix.
       console.error(
-        '[marginalia] `git merge-file` is unavailable, so proposals needing a three-way merge cannot be accepted. Install git in the runtime image. Cause:',
+        '[marginalia] `git merge-file` is unavailable, so proposals needing a three-way merge cannot be accepted. Check that git is installed and the temp directory is writable. Cause:',
         err instanceof Error ? err.message : err,
       );
     }
     return { ok: false, reason: 'unavailable' };
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    if (dir !== null) rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * A character to merge in place of NUL, or null when no side has one.
+ * `git merge-file` takes a text with a NUL near its start for binary and
+ * refuses it, and has no option to say otherwise.
+ */
+function nulStandIn(sides: ThreeWaySides): string | null {
+  const texts = [sides.current, sides.base, sides.proposed];
+  if (!texts.some((text) => text.includes('\0'))) return null;
+  // Private use, so hardly ever taken; far more of them than a text uses.
+  let code = 0xe000;
+  while (texts.some((text) => text.includes(String.fromCharCode(code)))) code += 1;
+  return String.fromCharCode(code);
 }
 
 function conflictResult(marked: string): ThreeWayMerge {
@@ -150,13 +166,15 @@ function conflictResult(marked: string): ThreeWayMerge {
 
 /** True when some non-empty side would have to be terminated to merge. */
 function needsTerminator(sides: ThreeWaySides): boolean {
-  return [sides.current, sides.base, sides.proposed].some(
-    (side) => side !== '' && !side.endsWith('\n'),
-  );
+  return [sides.current, sides.base, sides.proposed].some(isUnterminated);
+}
+
+function isUnterminated(side: string): boolean {
+  return side !== '' && !side.endsWith('\n');
 }
 
 function terminate(sides: ThreeWaySides): ThreeWaySides {
-  const pad = (side: string) => (side === '' || side.endsWith('\n') ? side : `${side}\n`);
+  const pad = (side: string) => (isUnterminated(side) ? `${side}\n` : side);
   return { current: pad(sides.current), base: pad(sides.base), proposed: pad(sides.proposed) };
 }
 
@@ -165,22 +183,28 @@ function terminate(sides: ThreeWaySides): ThreeWaySides {
  * gives back text that ends the way the inputs did. Only the last
  * segment can carry the added newline; terminators inside the document
  * were always real.
+ *
+ * The final newline is merged like any other text: the proposal decides
+ * if it added or removed one, and the document keeps its own otherwise.
  */
-function stripInventedTerminator(merged: ThreeWayMerge): ThreeWayMerge {
+function stripInventedTerminator(merged: ThreeWayMerge, sides: ThreeWaySides): ThreeWayMerge {
   const chop = (text: string) => (text.endsWith('\n') ? text.slice(0, -1) : text);
-  if (merged.ok) return { ok: true, text: chop(merged.text) };
+  const chopLike = (text: string, side: string) => (isUnterminated(side) ? chop(text) : text);
+  const decider =
+    isUnterminated(sides.proposed) === isUnterminated(sides.base) ? sides.current : sides.proposed;
+  if (merged.ok) return { ok: true, text: chopLike(merged.text, decider) };
   if (merged.reason !== 'conflict') return merged;
 
   const segments = [...merged.segments];
   const last = segments.at(-1);
   if (last?.kind === 'stable') {
-    segments[segments.length - 1] = { ...last, text: chop(last.text) };
+    segments[segments.length - 1] = { ...last, text: chopLike(last.text, decider) };
   } else if (last?.kind === 'conflict') {
     segments[segments.length - 1] = {
       ...last,
-      current: chop(last.current),
-      base: chop(last.base),
-      proposed: chop(last.proposed),
+      current: chopLike(last.current, sides.current),
+      base: chopLike(last.base, sides.base),
+      proposed: chopLike(last.proposed, sides.proposed),
     };
   }
   return { ok: false, reason: 'conflict', marked: chop(merged.marked), segments };
