@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { type App, createApp } from '../src/app.js';
 import { CLIENT_HEADER, CLIENT_NAME_HEADER, INVITE_HEADER } from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
-import { crissCrossProposal } from './criss-cross.js';
 
 const ALICE = { id: 'aaaaaaaaaaaaaaaaaaaa', name: 'Alice' };
 const BOB = { id: 'bbbbbbbbbbbbbbbbbbbb', name: 'Bob' };
@@ -2313,9 +2312,7 @@ describe('threads API', () => {
     // A deployment without `git` cannot run the three-way merge that
     // backs accept. That must not come back as 409 proposal-conflict:
     // the proposal is fine and the user has nothing to fix.
-    // A criss-cross history is what reaches the native fallback.
-    const paras = [1, 2, 3, 4, 5, 6].map((n) => `Para ${n} baseline.`);
-    const uid = await newDoc(`# Welcome\n\n${paras.join('\n\n')}\n`);
+    const uid = await newDoc('# Welcome\n\nPara 1 baseline.\n\nPara 2 baseline.\n');
 
     const blockFor = async (text: string) => {
       const res = await app.hono.fetch(
@@ -2351,17 +2348,10 @@ describe('threads API', () => {
         }),
       );
 
-    const ids: string[] = [];
-    for (const n of [1, 2]) {
-      ids.push(await propose(`Para ${n} baseline.`, `Para ${n} edited.`));
-    }
-    for (const id of ids) expect((await accept(id)).status).toBe(200);
-
-    const late = await propose('Para 6 baseline.', 'Para 6 edited.');
-    await crissCrossProposal(app.store, { uid, format: 'markdown' }, late, {
-      displayName: BOB.name,
-      clientId: BOB.id,
-    });
+    const first = await propose('Para 1 baseline.', 'Para 1 edited.');
+    const late = await propose('Para 2 baseline.', 'Para 2 edited.');
+    // Moves the document on, so accepting the other one takes a merge.
+    expect((await accept(first)).status).toBe(200);
 
     const realPath = process.env.PATH;
     process.env.PATH = join(dir, 'no-binaries-here');

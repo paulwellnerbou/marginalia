@@ -115,6 +115,87 @@ describe('mergeThreeWay', () => {
     expect(merged.text).toBe('one\nTWO');
   });
 
+  test('a document with its own marker-like lines still merges', async () => {
+    const base = `one\n\n${'<'.repeat(24)} banner\n\ntwo\n`;
+    const merged = await mergeThreeWay({
+      current: base.replace('one', 'ONE'),
+      base,
+      proposed: base.replace('two', 'TWO'),
+    });
+    expect(merged).toEqual({ ok: true, text: base.replace('one', 'ONE').replace('two', 'TWO') });
+  });
+
+  for (const char of ['<', '|', '=', '>']) {
+    test(`a conflict keeps document lines made of ${char}`, async () => {
+      const line = char.repeat(21);
+      const side = (text: string) =>
+        `top\n${line} label\n${line}\n\n${text}\n${line}${char}\n${text} ${line}\nend\n`;
+      // Also as part of the change, where the line is inside the hunk.
+      const changed = (text: string) => side(`${text}\n${line}\n${text}`);
+      const [current, base, proposed] = [changed('mine'), side('base'), changed('theirs')];
+
+      const merged = await mergeThreeWay({ current, base, proposed });
+      if (merged.ok || merged.reason !== 'conflict') throw new Error('expected a conflict');
+      const all = (choice: 'current' | 'proposed') =>
+        resolveSegments(
+          merged.segments,
+          conflicts(merged.segments).map(() => choice),
+        );
+      expect(all('current')).toBe(current);
+      expect(all('proposed')).toBe(proposed);
+    });
+  }
+
+  test('merges text with a NUL character, which git takes for binary', async () => {
+    // The second character is what would stand in for the NUL.
+    const base = 'one\n\na\0b\ue000c\n\ntwo\n';
+    const current = base.replace('one', 'ONE');
+    expect(await mergeThreeWay({ current, base, proposed: base.replace('two', 'TWO') })).toEqual({
+      ok: true,
+      text: current.replace('two', 'TWO'),
+    });
+
+    const proposed = base.replace('one', 'uno');
+    const conflict = await mergeThreeWay({ current, base, proposed });
+    if (conflict.ok || conflict.reason !== 'conflict') throw new Error('expected a conflict');
+    expect(resolveSegments(conflict.segments, ['proposed'])).toBe(proposed);
+  });
+
+  test('reports unavailable when the temp directory cannot be used', async () => {
+    const realTmp = process.env.TMPDIR;
+    process.env.TMPDIR = '/nonexistent/marginalia-tmp';
+    try {
+      expect(await mergeThreeWay({ current: 'a\n', base: 'b\n', proposed: 'c\n' })).toEqual({
+        ok: false,
+        reason: 'unavailable',
+      });
+    } finally {
+      if (realTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = realTmp;
+    }
+  });
+
+  test('a trailing newline only the document has survives', async () => {
+    const merged = await mergeThreeWay({
+      current: 'one\ntwo\nthree\n',
+      base: 'one\ntwo\nthree',
+      proposed: 'ONE\ntwo\nthree',
+    });
+    expect(merged).toEqual({ ok: true, text: 'ONE\ntwo\nthree\n' });
+  });
+
+  test('a proposal can add or remove the trailing newline', async () => {
+    const [bare, terminated] = ['one\ntwo', 'one\ntwo\n'];
+    expect(await mergeThreeWay({ current: bare, base: bare, proposed: terminated })).toEqual({
+      ok: true,
+      text: terminated,
+    });
+    expect(await mergeThreeWay({ current: terminated, base: terminated, proposed: bare })).toEqual({
+      ok: true,
+      text: bare,
+    });
+  });
+
   test('a conflict on an unterminated last line invents no newline', async () => {
     // Block ranges are sliced without their terminator, so every hunk a
     // single-paragraph proposal produces looks like this.

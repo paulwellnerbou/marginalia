@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as git from 'isomorphic-git';
 import { type DocLocator, GitStore } from '../src/git-store.js';
-import { crissCrossProposal } from './criss-cross.js';
 
 /**
  * A save that fails to commit must leave the working file as it was:
@@ -83,28 +82,13 @@ describe.skipIf(process.getuid?.() === 0)('GitStore write rollback', () => {
     expect(store.read(doc)).toBe(INITIAL);
   });
 
-  test('a failed accept through the native merge leaves the source as it was', async () => {
-    const paras = [1, 2, 3, 4, 5, 6].map((n) => `Para ${n} baseline.`);
-    const base = `# Title\n\n${paras.join('\n\n')}\n`;
-    await store.write(doc, base, author, 'upload');
-    const baseOid = await git.resolveRef({ fs, dir: store.repoDir(doc.uid), ref: 'main' });
-    for (const n of [1, 2]) {
-      const edited = base.replace(`Para ${n} baseline.`, `Para ${n} edited.`);
-      await store.createProposalBranch(doc, baseOid, `p${n}`, edited, author);
-    }
-    expect((await store.mergeProposalBranch(doc, 'p1', author)).ok).toBe(true);
-    expect((await store.mergeProposalBranch(doc, 'p2', author)).ok).toBe(true);
+  test('a failed three-way accept leaves the source as it was', async () => {
+    const base = '# Title\n\nPara A.\n\nPara B.\n';
+    const { oid: baseOid } = await store.write(doc, base, author, 'upload');
+    const proposed = base.replace('Para B.', 'Para B from x.');
+    await store.createProposalBranch(doc, baseOid, 'x', proposed, author);
+    await store.write(doc, base.replace('Para A.', 'Para A, edited.'), author, 'update');
     const before = store.read(doc);
-    const mainBefore = await git.resolveRef({ fs, dir: store.repoDir(doc.uid), ref: 'main' });
-    await store.createProposalBranch(
-      doc,
-      mainBefore,
-      'x',
-      before.replace('Para 6 baseline.', 'Para 6 from x.'),
-      author,
-    );
-    // Only a criss-cross reaches the native fallback that writes the file.
-    await crissCrossProposal(store, doc, 'x', author);
 
     await withReadOnlyMain(async () => {
       await expect(store.mergeProposalBranch(doc, 'x', author)).rejects.toThrow();
@@ -113,7 +97,7 @@ describe.skipIf(process.getuid?.() === 0)('GitStore write rollback', () => {
     expect(await workingTreeClean()).toBe(true);
 
     expect((await store.mergeProposalBranch(doc, 'x', author)).ok).toBe(true);
-    expect(store.read(doc)).toContain('Para 6 from x.');
+    expect(store.read(doc)).toContain('Para B from x.');
   });
 
   /** Keeps a checkout from replacing the document file, in place or by rename. */

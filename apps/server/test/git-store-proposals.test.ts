@@ -1,11 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as git from 'isomorphic-git';
 import { type DocLocator, GitStore } from '../src/git-store.js';
-import { crissCrossProposal } from './criss-cross.js';
 
 /**
  * Tests for the proposal-branch primitives on GitStore. The lifecycle:
@@ -342,7 +341,7 @@ Para C baseline.
     expect(r1.ok).toBe(true);
 
     // p2's parent is the original baseOid, but
-    // main has advanced. iso-git should 3-way merge.
+    // main has advanced, so this takes a 3-way merge.
     const r2 = await store.mergeProposalBranch(doc, 'p2', author);
     expect(r2.ok).toBe(true);
     const after = store.read(doc);
@@ -385,7 +384,7 @@ Para C baseline.
     expect((await store.history(doc)).map((e) => e.oid)).toEqual([oid, uploadOid]);
   });
 
-  test('mergeProposalBranch returns structured conflict info on overlapping edits', async () => {
+  test('mergeProposalBranch reports a conflict on overlapping edits', async () => {
     const baseOid = await mainOid();
     const aProposed = INITIAL.replace('Para B baseline.', 'Para B from p1.');
     const bProposed = INITIAL.replace('Para B baseline.', 'Para B from p2.');
@@ -396,11 +395,7 @@ Para C baseline.
     expect(r1.ok).toBe(true);
 
     const r2 = await store.mergeProposalBranch(doc, 'p2', author);
-    expect(r2.ok).toBe(false);
-    if (r2.ok) return;
-    expect(r2.reason).toBe('conflict');
-    if (r2.reason !== 'conflict') return;
-    expect(r2.conflict.bothModified).toContain('document.md');
+    expect(r2).toEqual({ ok: false, reason: 'conflict' });
     // Main must NOT have moved on a conflicted merge attempt.
     expect(store.read(doc)).toBe(aProposed);
   });
@@ -467,41 +462,25 @@ Para C baseline.
   });
 
   /**
-   * A runtime image without `git` used to report every proposal that
-   * iso-git couldn't merge as an unresolvable conflict, so proposals
-   * that merge perfectly well became permanently unacceptable. Hiding
-   * the PATH reproduces exactly that deployment; a criss-cross history
-   * is what reaches the native fallback.
+   * A runtime image without `git` can't merge, which says nothing about
+   * the proposal: reported as a conflict, it would look unresolvable.
+   * Hiding the PATH reproduces exactly that deployment.
    */
   test('a missing `git` reports unavailable rather than conflict', async () => {
-    const paras = [1, 2, 3, 4, 5, 6].map((n) => `Para ${n} baseline.`);
-    const base = `# Title\n\n${paras.join('\n\n')}\n`;
-    await store.write(doc, base, author, 'update');
-    const baseOid = await mainOid();
-    const edit = (n: number) => base.replace(`Para ${n} baseline.`, `Para ${n} edited.`);
-
-    for (const n of [1, 2]) {
-      await store.createProposalBranch(doc, baseOid, `p${n}`, edit(n), author);
-    }
-    expect((await store.mergeProposalBranch(doc, 'p1', author)).ok).toBe(true);
-    expect((await store.mergeProposalBranch(doc, 'p2', author)).ok).toBe(true);
-
-    const xProposed = store.read(doc).replace('Para 6 baseline.', 'Para 6 from x.');
-    await store.createProposalBranch(doc, await mainOid(), 'x', xProposed, author);
-    await crissCrossProposal(store, doc, 'x', author);
+    const proposed = INITIAL.replace('Para C baseline.', 'Para C from x.');
+    await store.createProposalBranch(doc, await mainOid(), 'x', proposed, author);
 
     const realPath = process.env.PATH;
     process.env.PATH = join(dir, 'no-binaries-here');
     try {
+      // Nothing to merge while the document is still what it was written against.
+      expect(await store.proposalMergeStatus(doc, 'x')).toBe('clean');
+
+      await store.write(doc, INITIAL.replace('Title', 'New title'), author, 'update');
+      const unavailable = { ok: false, reason: 'unavailable' } as const;
       expect(await store.proposalMergeStatus(doc, 'x')).toBe('unavailable');
-      expect(await store.mergeProposalBranch(doc, 'x', author)).toEqual({
-        ok: false,
-        reason: 'unavailable',
-      });
-      expect(await store.previewProposalMergeWithGit(doc, 'x')).toEqual({
-        ok: false,
-        reason: 'unavailable',
-      });
+      expect(await store.mergeProposalBranch(doc, 'x', author)).toEqual(unavailable);
+      expect(await store.previewProposalMergeWithGit(doc, 'x')).toEqual(unavailable);
     } finally {
       // Assigning `undefined` back would leave the key defined (and under
       // Node would set the literal string "undefined"), so an unset PATH
@@ -514,7 +493,83 @@ Para C baseline.
     // about it was ever wrong.
     expect(await store.proposalMergeStatus(doc, 'x')).toBe('clean');
     expect((await store.mergeProposalBranch(doc, 'x', author)).ok).toBe(true);
-    expect(store.read(doc)).toContain('Para 6 from x.');
+    expect(store.read(doc)).toBe(proposed.replace('Title', 'New title'));
+  });
+
+  test('a merge moves main before it touches the file', async () => {
+    // Killed in between, the accept is on main and accepting again finishes
+    // it. The other way round its text would be in the file and nowhere else.
+    const proposed = INITIAL.replace('Para C baseline.', 'Para C from x.');
+    await store.createProposalBranch(doc, await mainOid(), 'x', proposed, author);
+    await store.write(doc, INITIAL.replace('Title', 'New title'), author, 'update');
+    const before = store.read(doc);
+
+    const commit = git.commit;
+    let fileAtCommit = '';
+    const spy = spyOn(git, 'commit').mockImplementation((args) => {
+      fileAtCommit = store.read(doc);
+      return commit(args);
+    });
+    try {
+      expect(await store.mergeProposalBranch(doc, 'x', author)).toMatchObject({ ok: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fileAtCommit).toBe(before);
+    expect(store.read(doc)).toBe(proposed.replace('Title', 'New title'));
+  });
+
+  test('a merge reads no history from before the proposal', async () => {
+    const repo = store.repoDir(doc.uid);
+    const rootOid = await mainOid();
+    await store.write(doc, INITIAL.replace('Para A baseline.', 'Para A edited.'), author, 'update');
+    const proposed = store.read(doc).replace('Para C baseline.', 'Para C from x.');
+    const { commitOid } = await store.createProposalBranch(
+      doc,
+      await mainOid(),
+      'x',
+      proposed,
+      author,
+    );
+    const edited = store.read(doc).replace('Title', 'New title');
+    await store.write(doc, `${edited}\nMore.\n`, author, 'update');
+    const { oid: movedTo } = await store.write(doc, edited, author, 'update');
+
+    // Walking back to it would fail from here on.
+    rmSync(join(repo, '.git', 'objects', rootOid.slice(0, 2), rootOid.slice(2)));
+
+    expect(await store.proposalMergeStatus(doc, 'x')).toBe('clean');
+    expect(await store.mergeProposalBranch(doc, 'x', author)).toMatchObject({ ok: true });
+    expect(store.read(doc)).toBe(proposed.replace('Title', 'New title'));
+    const { commit } = await git.readCommit({ fs, dir: repo, oid: await mainOid() });
+    expect(commit.parent).toEqual([movedTo, commitOid]);
+  });
+
+  test('accepting keeps a change that was undone after the proposal was written', async () => {
+    const change = async (from: string, to: string) => {
+      await store.write(doc, store.read(doc).replace(from, to), author, 'update');
+    };
+    const propose = async (id: string, from: string, to: string) => {
+      const proposed = store.read(doc).replace(from, to);
+      await store.createProposalBranch(doc, await mainOid(), id, proposed, author);
+    };
+    // Accepted late, the early proposal is a short way back from main to
+    // a version older than the one `late` was written against. Merged from
+    // that, `late` would appear to be what changed Para B.
+    await propose('early', 'Para A baseline.', 'Para A from early.');
+    await change('Para B baseline.', 'Para B changed.');
+    await propose('late', 'Para C baseline.', 'Para C from late.');
+    await change('Title', 'First title');
+    await change('First title', 'New title');
+    expect(await store.mergeProposalBranch(doc, 'early', author)).toMatchObject({ ok: true });
+    await change('Para B changed.', 'Para B baseline.');
+
+    expect(await store.mergeProposalBranch(doc, 'late', author)).toMatchObject({ ok: true });
+    expect(store.read(doc)).toBe(
+      INITIAL.replace('Title', 'New title')
+        .replace('Para A baseline.', 'Para A from early.')
+        .replace('Para C baseline.', 'Para C from late.'),
+    );
   });
 
   test('previewProposalMergeWithGit materializes a native three-way merge without moving main', async () => {
@@ -620,9 +675,6 @@ Para C baseline.
   });
 
   test('mergeProposalBranch updates the working tree on a 3-way merge', async () => {
-    // Regression: iso-git's `merge` advances the ref but leaves the
-    // working tree pointing at the old tree. We force a checkout after
-    // a 3-way merge so subsequent `read()` calls see the merged file.
     const baseOid = await mainOid();
     await store.createProposalBranch(
       doc,
