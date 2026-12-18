@@ -49,15 +49,10 @@ export type ThreeWayMerge =
  * Long markers instead of git's default seven characters. The sides of
  * a conflict are document text, and in Markdown a line of exactly seven
  * `=` is a setext heading underline, not a separator — parsing that as
- * one splits a hunk in the wrong place. Twenty-one is past anything
- * prose produces by accident.
+ * one splits a hunk in the wrong place. Twenty-one is past most of what
+ * prose produces; `markerSizeFor` goes past the rest.
  */
 const MARKER_SIZE = 21;
-const MARKER = (char: string) => char.repeat(MARKER_SIZE);
-const OPEN_MARKER = MARKER('<');
-const BASE_MARKER = MARKER('|');
-const SEPARATOR = MARKER('=');
-const CLOSE_MARKER = MARKER('>');
 
 /**
  * Only warn once per process. A missing `git` makes every proposal in
@@ -87,6 +82,7 @@ export async function mergeThreeWay(sides: ThreeWaySides): Promise<ThreeWayMerge
 }
 
 async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
+  const markerSize = markerSizeFor(sides);
   const nul = nulStandIn(sides);
   const hide = (text: string) => (nul ? text.replaceAll('\0', nul) : text);
   const restore = (text: string) => (nul ? text.replaceAll(nul, '\0') : text);
@@ -105,7 +101,7 @@ async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
         'merge-file',
         '-p',
         '--diff3',
-        `--marker-size=${MARKER_SIZE}`,
+        `--marker-size=${markerSize}`,
         '-L',
         'current',
         '-L',
@@ -128,7 +124,7 @@ async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
     const code = (err as { code?: string | number }).code;
     if (typeof code === 'number' && code >= 1 && code <= 127) {
       const stdout = (err as { stdout?: string }).stdout;
-      if (typeof stdout === 'string') return conflictResult(restore(stdout));
+      if (typeof stdout === 'string') return conflictResult(restore(stdout), markerSize);
       return { ok: false, reason: 'conflict', marked: '', segments: [] };
     }
     if (!warnedMergeToolUnavailable) {
@@ -146,6 +142,17 @@ async function runMergeFile(sides: ThreeWaySides): Promise<ThreeWayMerge> {
   }
 }
 
+/** A marker size that no line of the sides can be mistaken for. */
+function markerSizeFor(sides: ThreeWaySides): number {
+  let size = MARKER_SIZE;
+  for (const text of [sides.current, sides.base, sides.proposed]) {
+    for (const [run] of text.matchAll(/<{21,}|\|{21,}|={21,}|>{21,}/g)) {
+      size = Math.max(size, run.length + 1);
+    }
+  }
+  return size;
+}
+
 /**
  * A character to merge in place of NUL, or null when no side has one.
  * `git merge-file` takes a text with a NUL near its start for binary and
@@ -160,8 +167,9 @@ function nulStandIn(sides: ThreeWaySides): string | null {
   return String.fromCharCode(code);
 }
 
-function conflictResult(marked: string): ThreeWayMerge {
-  return { ok: false, reason: 'conflict', marked, segments: parseConflictSegments(marked) };
+function conflictResult(marked: string, markerSize: number): ThreeWayMerge {
+  const segments = parseConflictSegments(marked, markerSize);
+  return { ok: false, reason: 'conflict', marked, segments };
 }
 
 /** True when some non-empty side would have to be terminated to merge. */
@@ -219,7 +227,7 @@ function stripInventedTerminator(merged: ThreeWayMerge, sides: ThreeWaySides): T
  * what the resolver UI is built on, so segments keep their own line
  * terminators rather than being re-joined later.
  */
-export function parseConflictSegments(marked: string): ConflictSegment[] {
+export function parseConflictSegments(marked: string, markerSize = MARKER_SIZE): ConflictSegment[] {
   const lines = splitLines(marked);
   const segments: ConflictSegment[] = [];
   let stable: string[] = [];
@@ -232,11 +240,11 @@ export function parseConflictSegments(marked: string): ConflictSegment[] {
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] ?? '';
-    if (!startsWith(line, OPEN_MARKER)) {
+    if (!startsWith(line, '<'.repeat(markerSize))) {
       stable.push(line);
       continue;
     }
-    const hunk = readHunk(lines, i);
+    const hunk = readHunk(lines, i, markerSize);
     // An opener with no closer is truncated output, not a hunk. Treat
     // the rest as stable text so the segments still reassemble into the
     // document instead of silently dropping its tail.
@@ -255,6 +263,7 @@ export function parseConflictSegments(marked: string): ConflictSegment[] {
 function readHunk(
   lines: string[],
   start: number,
+  markerSize: number,
 ): { segment: ConflictSegment; nextIndex: number } | null {
   const current: string[] = [];
   const base: string[] = [];
@@ -263,15 +272,15 @@ function readHunk(
 
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i] ?? '';
-    if (startsWith(line, BASE_MARKER)) {
+    if (startsWith(line, '|'.repeat(markerSize))) {
       section = 'base';
       continue;
     }
-    if (startsWith(line, SEPARATOR)) {
+    if (startsWith(line, '='.repeat(markerSize))) {
       section = 'proposed';
       continue;
     }
-    if (startsWith(line, CLOSE_MARKER)) {
+    if (startsWith(line, '>'.repeat(markerSize))) {
       const sides = {
         current: current.join(''),
         base: base.join(''),

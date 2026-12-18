@@ -125,6 +125,27 @@ describe('mergeThreeWay', () => {
     expect(merged).toEqual({ ok: true, text: base.replace('one', 'ONE').replace('two', 'TWO') });
   });
 
+  for (const char of ['<', '|', '=', '>']) {
+    test(`a conflict keeps document lines made of ${char}`, async () => {
+      const line = char.repeat(21);
+      const side = (text: string) =>
+        `top\n${line} label\n${line}\n\n${text}\n${line}${char}\n${text} ${line}\nend\n`;
+      // Also as part of the change, where the line is inside the hunk.
+      const changed = (text: string) => side(`${text}\n${line}\n${text}`);
+      const [current, base, proposed] = [changed('mine'), side('base'), changed('theirs')];
+
+      const merged = await mergeThreeWay({ current, base, proposed });
+      if (merged.ok || merged.reason !== 'conflict') throw new Error('expected a conflict');
+      const all = (choice: 'current' | 'proposed') =>
+        resolveSegments(
+          merged.segments,
+          conflicts(merged.segments).map(() => choice),
+        );
+      expect(all('current')).toBe(current);
+      expect(all('proposed')).toBe(proposed);
+    });
+  }
+
   test('merges text with a NUL character, which git takes for binary', async () => {
     // The second character is what would stand in for the NUL.
     const base = 'one\n\na\0b\ue000c\n\ntwo\n';
