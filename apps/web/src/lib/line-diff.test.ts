@@ -160,6 +160,51 @@ function markdownDoc(paragraphs: number): string[] {
   return lines;
 }
 
+test('highlights all but the opening when a line keeps only its first sentence', () => {
+  const opening = 'Gabe has to swallow. ';
+  const oldRest =
+    'He wrote this for a woman who runs away from him. The one beside him walked down the hallway in the middle of the night because she wanted to hear him play';
+  const newRest =
+    'Only now does he feel how lonely he has been. He would like her to start again from the beginning, and he would like her shoulder to stay where it is';
+
+  const [removed, added] = diffLines(`${opening}${oldRest}.`, `${opening}${newRest}.`);
+
+  expect(removed?.segments).toEqual([
+    { changed: false, text: opening },
+    { changed: true, text: oldRest },
+    { changed: false, text: '.' },
+  ]);
+  expect(added?.segments).toEqual([
+    { changed: false, text: opening },
+    { changed: true, text: newRest },
+    { changed: false, text: '.' },
+  ]);
+});
+
+test('highlights all but the ending when a line keeps only its last sentence', () => {
+  const ending = ' And then the lights went out.';
+  const oldRest =
+    'Nobody had expected visitors, least of all during a thunderstorm with every road flooded and half our horses still out on those far meadows beyond town';
+  const newRest =
+    'Maeve counts seven horses, four saddles, two buckets; something is missing here tonight, though she cannot say what it might be until Jonas asks about his brown dog';
+
+  const [removed, added] = diffLines(`${oldRest}!${ending}`, `${newRest}?${ending}`);
+
+  expect(changedText(removed)).toEqual([`${oldRest}!`]);
+  expect(changedText(added)).toEqual([`${newRest}?`]);
+});
+
+test('does not pair lines that share only their markup', () => {
+  const before =
+    '- [ ] **Saddle the grey mare, then walk her slowly round our yard until she stops limping and lets you touch that sore leg**';
+  const after =
+    '- [ ] **Call Jonas about hay prices before Friday because winter comes early this year, so everyone will want some soon**';
+
+  const lines = diffLines(before, after);
+
+  expect(lines.map((line) => line.segments)).toEqual([undefined, undefined]);
+});
+
 test('recognizes an insertion in a long document', () => {
   const before = markdownDoc(400);
   const after = [...before];
