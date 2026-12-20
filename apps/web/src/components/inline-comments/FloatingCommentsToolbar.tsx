@@ -30,6 +30,8 @@ interface Props {
   /** False once the doc pane is too narrow for the column to render — the
    *  switch is left out rather than offered as a no-op. */
   columnModeAvailable: boolean;
+  /** Re-measure trigger: the rendered document was swapped. */
+  docHtml: string;
   docElementRef: RefObject<HTMLElement | null>;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   /** Thread whose card is currently open, or null. Prev/next step from
@@ -86,6 +88,7 @@ export function FloatingCommentsToolbar({
   onToggleHideResolved,
   onSwitchToColumn,
   columnModeAvailable,
+  docHtml,
   docElementRef,
   scrollContainerRef,
   currentThreadId,
@@ -206,6 +209,14 @@ export function FloatingCommentsToolbar({
     resizeObserver.observe(scroll);
     return () => resizeObserver.disconnect();
   }, [scrollContainerRef, docElementRef]);
+
+  // A swap that keeps the document's height never reaches the observer above.
+  // Going through state defers the sweep to the next render: the new markup is
+  // written by the document's own effect, which runs after this one.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: docHtml is the trigger, not an input.
+  useEffect(() => {
+    setLayoutVersion((version) => version + 1);
+  }, [docHtml]);
 
   const jump = useCallback(
     (direction: -1 | 1) => {
