@@ -38,6 +38,11 @@ interface Props {
    */
   pendingAnchor: CommentAnchor | null;
   focusedThread: { threadId: string; nonce: number; scroll: boolean } | null;
+  /**
+   * No card is open for the focus signal with this nonce any more — it was
+   * closed, or the signal never opened one. Must be stable.
+   */
+  onFocusReleased: (nonce: number) => void;
   displayName: string | null;
   mentionCandidates: string[];
   /** Both resolve `false` when the post failed; the composer keeps its draft. */
@@ -87,6 +92,7 @@ export function FloatingCommentsLayer({
   canComment,
   pendingAnchor,
   focusedThread,
+  onFocusReleased,
   displayName,
   mentionCandidates,
   onReply,
@@ -164,9 +170,11 @@ export function FloatingCommentsLayer({
       if (blockId) {
         onScrollToAnchor(blockId, target.anchor.quote, target.id, undefined, target.anchor);
       }
-      setOpenId(cardIdFor(target.id));
+      const cardId = cardIdFor(target.id);
+      if (cardId !== openId && lastNonce.current !== null) onFocusReleased(lastNonce.current);
+      setOpenId(cardId);
     },
-    [onScrollToAnchor, cardIdFor],
+    [onScrollToAnchor, cardIdFor, openId, onFocusReleased],
   );
 
   const threadRefs = useMemo<ThreadRefApi>(() => {
@@ -192,6 +200,12 @@ export function FloatingCommentsLayer({
     });
   }, [threads, cardIdFor]);
 
+  // Declared before the focus effect: when a close and a new focus signal
+  // land in one commit, the nonce read here must still be the closed card's.
+  useEffect(() => {
+    if (openId === null && lastNonce.current !== null) onFocusReleased(lastNonce.current);
+  }, [openId, onFocusReleased]);
+
   // Focus signal from DocumentLayout — highlight clicks, activity list,
   // deep links, toolbar navigation. Opens the popover, or flashes it if it
   // is open already.
@@ -202,8 +216,14 @@ export function FloatingCommentsLayer({
     if (lastNonce.current === focusedThread.nonce) return;
     lastNonce.current = focusedThread.nonce;
 
-    if (pendingAnchor || cardHasDraftText()) return;
-    if (!threads.some((t) => t.id === focusedThread.threadId)) return;
+    if (
+      pendingAnchor ||
+      cardHasDraftText() ||
+      !threads.some((t) => t.id === focusedThread.threadId)
+    ) {
+      onFocusReleased(focusedThread.nonce);
+      return;
+    }
 
     // Flash whichever card actually opens: targeting a nested proposal
     // opens the card it lives in, and `flashPhase` is that card's prop.
@@ -215,7 +235,7 @@ export function FloatingCommentsLayer({
     if (cardId === openId) {
       setFlash({ id: cardId, phase: focusedThread.nonce % 2 === 0 ? 'b' : 'a' });
     }
-  }, [focusedThread, threads, pendingAnchor, cardHasDraftText, cardIdFor, openId]);
+  }, [focusedThread, threads, pendingAnchor, cardHasDraftText, cardIdFor, openId, onFocusReleased]);
 
   // Separate from the focus effect: that one re-runs on openId changes,
   // and its cleanup would cancel the timer before the flash ends.

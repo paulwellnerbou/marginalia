@@ -706,6 +706,8 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
    */
   const [editingProposal, setEditingProposal] = useState<Thread | null>(null);
   const [focusedThread, setFocusedThread] = useState<ThreadFocusTarget | null>(null);
+  /** Nonce of the focus whose floating card has closed — see `revealedResolvedId`. */
+  const [releasedFocusNonce, setReleasedFocusNonce] = useState<number | null>(null);
   // The request each list last honoured, kept across their remounts —
   // see InlineCommentsList's handledFocusNonce.
   const threadsListFocus = useRef<number | null>(null);
@@ -3131,12 +3133,13 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
    * hidden, the way the Threads tab reveals one card past its filters.
    * Turning "Show resolved" on for it would put every settled thread in
    * the document back on the page and in the count. The next thread
-   * opened supersedes it.
+   * opened supersedes it, and closing its floating card ends it.
    */
   const revealedResolvedId = useMemo(() => {
-    const id = focusedThread?.threadId;
-    return id && commentThreads.some((t) => t.id === id && isResolved(t)) ? id : null;
-  }, [focusedThread?.threadId, commentThreads]);
+    if (!focusedThread || focusedThread.nonce === releasedFocusNonce) return null;
+    const id = focusedThread.threadId;
+    return commentThreads.some((t) => t.id === id && isResolved(t)) ? id : null;
+  }, [focusedThread, releasedFocusNonce, commentThreads]);
 
   /**
    * Threads that get a card: the section filter, then the
@@ -3580,6 +3583,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       canComment={canComment}
       pendingAnchor={canComment ? pendingAnchor : null}
       focusedThread={focusedThread}
+      onFocusReleased={setReleasedFocusNonce}
       displayName={effectiveDisplayName}
       mentionCandidates={mentionCandidates}
       onReply={onReply}
@@ -3868,6 +3872,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
                     onToggleHideResolved={() => setInlineCommentsHideResolved((v) => !v)}
                     onSwitchToColumn={() => setCommentsDisplayMode('column')}
                     columnModeAvailable={columnModeAvailable && !paged}
+                    docHtml={liveRendered.html}
                     docElementRef={docRef}
                     scrollContainerRef={docScrollRef}
                     currentThreadId={focusedThread?.threadId ?? null}

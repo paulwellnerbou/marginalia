@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { type Browser, chromium, type Page } from 'playwright';
 
 interface Hooked extends Window {
-  page: Record<'open' | 'draft', (id: string) => void>;
+  page: Record<'open' | 'draft' | 'setBlocks', (id: string) => void> & {
+    moveThread: (id: string, block: string) => void;
+  };
   frames: Frame[];
   recording: boolean;
 }
@@ -130,7 +132,9 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
       });
     }
 
-    const call = (name: 'open' | 'draft', id: string) =>
+    const threadCount = () => page.locator('.ic-float-toolbar .ic-toolbar-count').textContent();
+
+    const call = (name: 'open' | 'draft' | 'setBlocks', id: string) =>
       page.evaluate(({ name, id }) => (window as unknown as Hooked).page[name](id), { name, id });
 
     const track = (frames: Frame[], node: number) =>
@@ -178,6 +182,43 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
       expectFadeOut(frames, 0);
       expectFadeIn(track(frames, 1));
       expect(await page.evaluate((s) => document.activeElement?.matches(s), WINDOW)).toBe(true);
+    });
+
+    for (const [how, close] of [
+      ['Escape', () => page.keyboard.press('Escape')],
+      [
+        'its close button',
+        () => page.getByRole('button', { name: 'Close comment thread' }).click(),
+      ],
+      ['a tap on the text', () => page.mouse.click(700, 420)],
+      ['a new draft', () => call('draft', 'b3')],
+      ['another comment', () => call('open', 'a')],
+    ] as const) {
+      test(`a resolved thread is counted until ${how} closes it`, async () => {
+        expect(await threadCount()).toContain('2 threads');
+        await record(WINDOW, () => call('open', 'settled'));
+        expect(await page.locator(WINDOW).textContent()).toContain('Comment settled');
+        expect(await threadCount()).toContain('3 threads');
+        await record(WINDOW, close);
+        expect(await threadCount()).toContain('2 threads');
+
+        await record(WINDOW, () => call('open', 'settled'));
+        if (how !== 'a new draft') expect(await threadCount()).toContain('3 threads');
+      });
+    }
+
+    test('a resolved thread a draft keeps from opening is not counted', async () => {
+      await record(WINDOW, () => call('draft', 'b0'));
+      await record(WINDOW, () => call('open', 'settled'));
+      expect(await threadCount()).toContain('2 threads');
+    });
+
+    test('the count follows text that changes after its threads, at the same height', async () => {
+      await page.evaluate(() => (window as unknown as Hooked).page.moveThread('b', 'b2-edited'));
+      await page.waitForTimeout(100);
+      await call('setBlocks', 'b0 b1 b2-edited b3');
+      await page.waitForTimeout(100);
+      expect(await threadCount()).toContain('2 threads');
     });
 
     test('a second draft gets its own window and keeps the text', async () => {
