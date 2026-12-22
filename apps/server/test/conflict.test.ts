@@ -146,9 +146,20 @@ describe('mergeThreeWay', () => {
     });
   }
 
+  test('a long run of a marker character does not grow the markers', async () => {
+    const side = (text: string) => `${'='.repeat(500_000)}\n${text}\n${'='.repeat(21)}\nend\n`;
+    const [current, base, proposed] = [side('mine'), side('base'), side('theirs')];
+
+    const merged = await mergeThreeWay({ current, base, proposed });
+    if (merged.ok || merged.reason !== 'conflict') throw new Error('expected a conflict');
+    // Four markers around three one-word sides.
+    expect(merged.marked.length - current.length).toBeLessThan(200);
+    expect(resolveSegments(merged.segments, ['proposed'])).toBe(proposed);
+  });
+
   test('merges text with a NUL character, which git takes for binary', async () => {
-    // The second character is what would stand in for the NUL.
-    const base = 'one\n\na\0b\ue000c\n\ntwo\n';
+    // The rest are the escape character and texts that look escaped already.
+    const base = 'one\n\na\0b\ue000c\ue0001d\ue0000\0\n\ntwo\n';
     const current = base.replace('one', 'ONE');
     expect(await mergeThreeWay({ current, base, proposed: base.replace('two', 'TWO') })).toEqual({
       ok: true,
@@ -159,6 +170,18 @@ describe('mergeThreeWay', () => {
     const conflict = await mergeThreeWay({ current, base, proposed });
     if (conflict.ok || conflict.reason !== 'conflict') throw new Error('expected a conflict');
     expect(resolveSegments(conflict.segments, ['proposed'])).toBe(proposed);
+  });
+
+  test('merges text that uses every character there is', async () => {
+    let every = '';
+    for (let unit = 0; unit < 0xd800; unit++) every += String.fromCharCode(unit);
+    for (let unit = 0xe000; unit < 0x10000; unit++) every += String.fromCharCode(unit);
+    for (let i = 0; i < 1024; i++) every += String.fromCharCode(0xd800 + i, 0xdc00 + i);
+    const base = `one\n\n${every}\n\ntwo\n`;
+    const current = base.replace('one', 'ONE');
+
+    const merged = await mergeThreeWay({ current, base, proposed: base.replace('two', 'TWO') });
+    expect(merged).toEqual({ ok: true, text: current.replace('two', 'TWO') });
   });
 
   test('reports unavailable when the temp directory cannot be used', async () => {
