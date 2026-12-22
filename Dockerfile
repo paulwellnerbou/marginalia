@@ -58,11 +58,10 @@ RUN groupadd -g 999 marginalia && useradd -u 999 -g marginalia -s /bin/bash marg
 # things here do, so don't drop this on the grounds that the store is
 # pure JS:
 #
-#  - The three-way merge behind accepting an edit proposal. iso-git has
-#    no recursive merge strategy, so `mergeThreeWay` (conflict.ts) shells
-#    out to `git merge-file` for criss-cross histories and overlapping
-#    hunks. Without the binary every such proposal reports as an
-#    unresolvable conflict.
+#  - The three-way merge behind accepting an edit proposal.
+#    `mergeThreeWay` (conflict.ts) shells out to `git merge-file`
+#    whenever the document changed since the proposal was written.
+#    Without the binary every such accept answers 503.
 #  - Streaming the JSON bundle export's packfile
 #    (`GitStore.openHistoryPackStream`). This one fails *quietly*: it
 #    falls back to building the whole pack in memory, which is what got

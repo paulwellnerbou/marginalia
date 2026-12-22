@@ -592,10 +592,10 @@ export class GitStore {
    * The newest commit on main that accepted `proposalId`, if there is one
    * within `depth` commits of the head.
    *
-   * Every way an accept lands — as is, through iso-git's three-way merge
-   * or the native merge-file fallback — puts a commit on main whose
-   * message carries the proposal's `X-Marginalia-Proposal-ID` trailer,
-   * so the trailer is the one signal common to all three. Bounded
+   * Both ways an accept lands — as is or three-way merged — put a commit
+   * on main whose message carries the proposal's
+   * `X-Marginalia-Proposal-ID` trailer, so the trailer is the one signal
+   * common to both. Bounded
    * because a proposal that never landed would otherwise cost a walk of
    * the whole history every time someone retries it.
    */
@@ -1051,87 +1051,62 @@ export class GitStore {
         await checkoutMovedMain(dir, this.filename(doc.format), mainBefore, sourceBefore);
         return { ok: true, oid: mainBefore };
       };
-      let conflict: ProposalMergeConflict = {
-        filepaths: [this.filename(doc.format)],
-        bothModified: [this.filename(doc.format)],
-        deleteByUs: [],
-        deleteByTheirs: [],
-      };
+      let tipOid: string;
+      let tip: git.CommitObject;
       try {
-        const tipOid = await git.resolveRef({ fs, dir, ref: refName });
-        if (await isAcceptAtTip(dir, proposalId, mainBefore, tipOid)) return await landed();
-        const { commit: tip } = await git.readCommit({ fs, dir, oid: tipOid });
-        let oid: string | null;
-        if (tip.parent[0] === mainBefore) {
-          // A fast-forward would do, but it makes the proposer's commit the
-          // accept, and then only the database knows who accepted and when.
-          // One parent keeps it out of the web of merges iso-git has to find
-          // a single merge base in.
-          oid = await git.commit({
-            fs,
-            dir,
-            ref: 'refs/heads/main',
-            message: acceptMessage(proposalId, identity.clientId, tip.message),
-            author,
-            tree: tip.tree,
-            parent: [mainBefore],
-          });
-        } else {
-          const result = await git.merge({
-            fs,
-            dir,
-            ours: 'main',
-            theirs: refName,
-            author,
-            message,
-          });
-          // Undoing an accept takes its text out but leaves the proposal's
-          // commit an ancestor of main, so only the text can tell whether
-          // the change is in.
-          oid = result.alreadyMerged
-            ? null
-            : (result.oid ?? (await git.resolveRef({ fs, dir, ref: 'main' })));
-        }
-        if (oid !== null) {
-          // Both advance the ref without updating the working tree; checkout
-          // so `read()` reflects the accepted file.
-          await checkoutMovedMain(dir, this.filename(doc.format), mainBefore, sourceBefore);
-          this.noteWriteForMaintenance(doc.uid);
-          return { ok: true, oid };
-        }
+        tipOid = await git.resolveRef({ fs, dir, ref: refName });
+        tip = (await git.readCommit({ fs, dir, oid: tipOid })).commit;
       } catch (err) {
-        const e = err as Error & { code?: string; data?: Partial<ProposalMergeConflict> };
-        if (e.code === 'NotFoundError') return { ok: false, reason: 'absent' };
-        // MergeNotSupportedError: several best merge bases (a true
-        // criss-cross) — iso-git can't 3-way merge these, native git can.
-        if (e.code !== 'MergeConflictError' && e.code !== 'MergeNotSupportedError') throw err;
-        conflict = {
-          filepaths: e.data?.filepaths ?? [],
-          bothModified: e.data?.bothModified ?? [],
-          deleteByUs: e.data?.deleteByUs ?? [],
-          deleteByTheirs: e.data?.deleteByTheirs ?? [],
-        };
+        if ((err as { code?: string }).code === 'NotFoundError') {
+          return { ok: false, reason: 'absent' };
+        }
+        throw err;
+      }
+      if (await isAcceptAtTip(dir, proposalId, mainBefore, tipOid)) return await landed();
+
+      // Main moves first and the file follows. If the process dies in
+      // between, accepting again finds the accept on main and finishes it;
+      // a file written ahead of main would look like a lost paragraph.
+      const commit = async (tree: string, text: string, parent: string[]) => {
+        const oid = await git.commit({
+          fs,
+          dir,
+          ref: 'refs/heads/main',
+          message: text,
+          author,
+          tree,
+          parent,
+        });
+        await checkoutMovedMain(dir, this.filename(doc.format), mainBefore, sourceBefore);
+        this.noteWriteForMaintenance(doc.uid);
+        return { ok: true, oid } as const;
+      };
+
+      if (tip.parent[0] === mainBefore) {
+        // A fast-forward would do, but it makes the proposer's commit the
+        // accept, and then only the database knows who accepted and when.
+        const text = acceptMessage(proposalId, identity.clientId, tip.message);
+        return await commit(tip.tree, text, [mainBefore]);
       }
 
-      const nativeMerge = await this.previewProposalMergeWithGitUnlocked(doc, proposalId);
-      if (!nativeMerge.ok) {
-        return nativeMerge.reason === 'unavailable'
-          ? { ok: false, reason: 'unavailable' }
-          : { ok: false, reason: 'conflict', conflict };
+      const merge = await this.previewProposalMergeWithGitUnlocked(doc, proposalId);
+      if (!merge.ok) {
+        return merge.reason === 'merged' ? await landed() : { ok: false, reason: merge.reason };
       }
-      if (nativeMerge.after === nativeMerge.before) {
+      if (merge.after === merge.before) {
         const { commit: main } = await git.readCommit({ fs, dir, oid: mainBefore });
-        if (isAcceptOf(main.message, proposalId)) return landed();
+        if (isAcceptOf(main.message, proposalId)) return await landed();
         // Committed below all the same. Undoing an accept goes back to its
         // parent, so recording main's tip as the accept would have the undo
         // take out whatever edit that is.
       }
-      const oid = await commitFile(dir, this.filename(doc.format), nativeMerge.after, () =>
-        git.commit({ fs, dir, message, author }),
+      const tree = await writeTreeWithSource(
+        dir,
+        mainBefore,
+        this.filename(doc.format),
+        merge.after,
       );
-      await git.checkout({ fs, dir, ref: 'main', force: true });
-      this.noteWriteForMaintenance(doc.uid);
-      return { ok: true, oid };
+      return await commit(tree, message, [mainBefore, tipOid]);
     });
   }
 
@@ -1187,43 +1162,8 @@ export class GitStore {
     doc: DocLocator,
     proposalId: string,
   ): Promise<'clean' | 'conflict' | 'merged' | 'absent' | 'unavailable'> {
-    // Even with `dryRun: true`, iso-git's merge touches index/working-tree
-    // state — serialize through the per-doc lock alongside writes/merges.
-    return this.withLock(doc.uid, async () => {
-      const dir = this.repoDir(doc.uid);
-      if (!existsSync(join(dir, '.git'))) return 'absent';
-      const refName = proposalRef(proposalId);
-      let tipOid: string;
-      try {
-        tipOid = await git.resolveRef({ fs, dir, ref: refName });
-      } catch {
-        return 'absent';
-      }
-      const mainOid = await git.resolveRef({ fs, dir, ref: 'main' });
-      if (await isAcceptAtTip(dir, proposalId, mainOid, tipOid)) return 'merged';
-      try {
-        const result = await git.merge({
-          fs,
-          dir,
-          ours: 'main',
-          theirs: refName,
-          dryRun: true,
-          author: { name: 'check', email: 'check@local', timestamp: 0, timezoneOffset: 0 },
-        });
-        // Says nothing about the text once an accept was undone — see
-        // `mergeProposalBranch`.
-        if (!result.alreadyMerged) return 'clean';
-      } catch (err) {
-        const e = err as { code?: string };
-        // MergeNotSupportedError: iso-git lacks the recursive strategy, so
-        // it bails on a true criss-cross with several best merge bases.
-        // Native git resolves those, so it gets the same fallback as
-        // conflicts.
-        if (e.code !== 'MergeConflictError' && e.code !== 'MergeNotSupportedError') throw err;
-      }
-      const nativeMerge = await this.previewProposalMergeWithGitUnlocked(doc, proposalId);
-      return nativeMerge.ok ? 'clean' : nativeMerge.reason;
-    });
+    const preview = await this.previewProposalMergeWithGit(doc, proposalId);
+    return preview.ok ? 'clean' : preview.reason;
   }
 
   /**
@@ -1304,18 +1244,7 @@ export class GitStore {
     }
 
     const { commit: tipCommit } = await git.readCommit({ fs, dir, oid: tipOid });
-    const { commit: mainCommit } = await git.readCommit({ fs, dir, oid: mainOid });
-    const { tree } = await git.readTree({ fs, dir, oid: mainCommit.tree });
-    const blobOid = await git.writeBlob({
-      fs,
-      dir,
-      blob: new TextEncoder().encode(mergedSource),
-    });
-    const hasEntry = tree.some((e) => e.path === filename);
-    const newTree = hasEntry
-      ? tree.map((e) => (e.path === filename ? { ...e, oid: blobOid } : e))
-      : [...tree, { path: filename, mode: '100644', type: 'blob' as const, oid: blobOid }];
-    const newTreeOid = await git.writeTree({ fs, dir, tree: newTree });
+    const newTreeOid = await writeTreeWithSource(dir, mainOid, filename, mergedSource);
 
     const ts = Math.floor(Date.now() / 1000);
     const committer = {
@@ -1344,10 +1273,8 @@ export class GitStore {
   }
 
   /**
-   * Native Git's merge-file sometimes handles textual merges more
-   * capably than iso-git's recursive merge. This is a pure preview:
-   * it reads main/base/proposal blobs and never mutates refs or the
-   * working tree.
+   * The document with the proposal merged in. A pure preview: it reads
+   * main/base/proposal blobs and never mutates refs or the working tree.
    */
   async previewProposalMergeWithGit(
     doc: DocLocator,
@@ -1396,6 +1323,13 @@ export class GitStore {
     });
   }
 
+  /**
+   * Merges from the proposal's parent rather than through iso-git's
+   * `merge`, which looks for the merge base by reading every commit back
+   * to the first one. A proposal is a single commit, so its parent is the
+   * merge base. Once an accept was undone git would say the proposal is
+   * already merged, and only merging from the parent brings it back.
+   */
   private async previewProposalMergeWithGitUnlocked(
     doc: DocLocator,
     proposalId: string,
@@ -1425,8 +1359,9 @@ export class GitStore {
     if (!baseOid) return { ok: false, reason: 'absent' };
 
     const before = await this.readAt(doc, mainOid);
-    const base = await this.readAt(doc, baseOid);
     const proposed = await this.readAt(doc, tipOid);
+    if (baseOid === mainOid) return { ok: true, before, after: proposed, mainOid };
+    const base = await this.readAt(doc, baseOid);
     const merged = await mergeThreeWay({ current: before, base, proposed });
     return merged.ok
       ? { ok: true, before, after: merged.text, mainOid }
@@ -1484,17 +1419,9 @@ function acceptMessage(proposalId: string, clientId: string, proposalMessage: st
   );
 }
 
-interface ProposalMergeConflict {
-  filepaths: string[];
-  bothModified: string[];
-  deleteByUs: string[];
-  deleteByTheirs: string[];
-}
-
 export type MergeProposalResult =
   | { ok: true; oid: string }
-  | { ok: false; reason: 'conflict'; conflict: ProposalMergeConflict }
-  | { ok: false; reason: 'absent' | 'unavailable' };
+  | { ok: false; reason: 'conflict' | 'absent' | 'unavailable' };
 
 export type PreviewProposalMergeResult =
   | { ok: true; before: string; after: string; mainOid: string }
@@ -1786,6 +1713,26 @@ async function commitFile(
     }
     throw err;
   }
+}
+
+/** The tree of `commitOid` with the document's source replaced; moves no ref. */
+async function writeTreeWithSource(
+  dir: string,
+  commitOid: string,
+  filename: string,
+  source: string,
+): Promise<string> {
+  const { commit } = await git.readCommit({ fs, dir, oid: commitOid });
+  const { tree } = await git.readTree({ fs, dir, oid: commit.tree });
+  const oid = await git.writeBlob({ fs, dir, blob: new TextEncoder().encode(source) });
+  const hasEntry = tree.some((e) => e.path === filename);
+  return git.writeTree({
+    fs,
+    dir,
+    tree: hasEntry
+      ? tree.map((e) => (e.path === filename ? { ...e, oid } : e))
+      : [...tree, { path: filename, mode: '100644', type: 'blob' as const, oid }],
+  });
 }
 
 /**
