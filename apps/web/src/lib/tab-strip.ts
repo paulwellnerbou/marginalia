@@ -1,5 +1,5 @@
-/** Room a tab keeps from a clipped edge, so the edge fade never covers it.
- *  Matches the fade width of `.right-tab-list` in app.css. */
+/** Width of the fade at a clipped edge, and so the room a revealed tab
+ *  keeps from it. */
 export const TAB_STRIP_FADE_PX = 24;
 
 /** Which ends of a horizontally scrolling strip have content past them. */

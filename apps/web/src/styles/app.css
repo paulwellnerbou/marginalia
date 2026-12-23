@@ -1572,19 +1572,19 @@ button.primary:disabled {
   flex-direction: column;
   height: 100%;
 }
-/* Fades whichever end has tabs scrolled out of sight. The width matches
-   TAB_STRIP_FADE_PX in lib/tab-strip.ts. */
+/* Fades whichever end has tabs scrolled out of sight. ScrollingTabList
+   sets --tab-fade. */
 .right-tab-list {
   --fade-start: 0px;
   --fade-end: 0px;
   min-width: 0;
-  scroll-padding-inline: 24px;
+  scroll-padding-inline: var(--tab-fade);
 }
 .right-tab-list[data-hidden-start] {
-  --fade-start: 24px;
+  --fade-start: var(--tab-fade);
 }
 .right-tab-list[data-hidden-end] {
-  --fade-end: 24px;
+  --fade-end: var(--tab-fade);
 }
 .right-tab-list:is([data-hidden-start], [data-hidden-end]) {
   -webkit-mask-image: linear-gradient(

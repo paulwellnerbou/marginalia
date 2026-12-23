@@ -1,6 +1,13 @@
 import { Tabs } from '@radix-ui/themes';
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
-import { hiddenEdges, scrollLeftToReveal } from '../lib/tab-strip.js';
+import {
+  type CSSProperties,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import { hiddenEdges, scrollLeftToReveal, TAB_STRIP_FADE_PX } from '../lib/tab-strip.js';
 
 const WHEEL_LINE_PX = 16;
 
@@ -86,6 +93,7 @@ export function ScrollingTabList({ value, children }: { value: string; children:
       ref={listRef}
       size="1"
       className="right-tab-list"
+      style={{ '--tab-fade': `${TAB_STRIP_FADE_PX}px` } as CSSProperties}
       data-hidden-start={hidden.start || undefined}
       data-hidden-end={hidden.end || undefined}
     >
