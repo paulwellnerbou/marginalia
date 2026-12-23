@@ -699,6 +699,12 @@ button.primary:disabled {
   right: 0;
   width: var(--pane-overlay-comments-width, 320px);
 }
+/* The body carries the stored width inline, so it needs the pane's cap as
+   well, or its far end is clipped with no way to scroll to it. Not 100%:
+   that would reflow it while the pane collapses. */
+.doc-layout-overlay .pane-body {
+  max-width: 85vw;
+}
 .pane-scrim {
   position: absolute;
   inset: 0;
@@ -1565,6 +1571,34 @@ button.primary:disabled {
   display: flex;
   flex-direction: column;
   height: 100%;
+}
+/* Fades whichever end has tabs scrolled out of sight. The width matches
+   TAB_STRIP_FADE_PX in lib/tab-strip.ts. */
+.right-tab-list {
+  --fade-start: 0px;
+  --fade-end: 0px;
+  min-width: 0;
+  scroll-padding-inline: 24px;
+}
+.right-tab-list[data-hidden-start] {
+  --fade-start: 24px;
+}
+.right-tab-list[data-hidden-end] {
+  --fade-end: 24px;
+}
+.right-tab-list:is([data-hidden-start], [data-hidden-end]) {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--fade-start) calc(100% - var(--fade-end)),
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--fade-start) calc(100% - var(--fade-end)),
+    transparent
+  );
 }
 .right-tab-panel {
   overflow-y: auto;
