@@ -199,6 +199,7 @@ import { McpPanel } from './McpPanel.js';
 import { PageJump } from './PageJump.js';
 import { type DocumentSearchOptions, type FolderLinks, RenderedDoc } from './RenderedDoc.js';
 import { ResizeHandle } from './ResizeHandle.js';
+import { ScrollingTabList } from './ScrollingTabList.js';
 import { type ProposalTarget, SelectionToolbar } from './SelectionToolbar.js';
 import { ThemeSelect } from './ThemeSelect.js';
 import { ProposalComposer, ProposalEditComposer } from './ThreadComposer.js';
@@ -4091,7 +4092,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
                       className="right-tabs"
                     >
                       <Flex align="center" px="2" pt="2" className="pane-header">
-                        <Tabs.List size="1">
+                        <ScrollingTabList value={rightTab}>
                           <Tabs.Trigger value="activities">Activities</Tabs.Trigger>
                           <Tabs.Trigger value="comments">
                             <Flex align="center" gap="2">
@@ -4128,7 +4129,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
                               </Flex>
                             </Tabs.Trigger>
                           )}
-                        </Tabs.List>
+                        </ScrollingTabList>
                         <span className="spacer" />
                         <Tooltip content="Collapse">
                           <IconButton variant="ghost" size="1" onClick={() => openComments(false)}>
