@@ -53,6 +53,18 @@ describe('windowedRange', () => {
     expect(r.padTop + rendered + r.padBottom).toBe(keys.length * HEIGHT);
   });
 
+  test('unmeasured rows take their own estimate', () => {
+    const estimates = keys.map((_, i) => (i % 2 === 0 ? 50 : 150));
+    const r = range({
+      heights: new Map([['t0', 70]]),
+      estimateHeight: estimates,
+      viewportTop: 5_000,
+    });
+
+    expect(r.padTop).toBe(estimates.slice(0, r.start).reduce((sum, h) => sum + h, 20));
+    expect(r.padBottom).toBe(estimates.slice(r.end).reduce((sum, h) => sum + h, 0));
+  });
+
   test('overscan keeps rows rendered beyond the viewport edges', () => {
     const tight = range({ viewportTop: 50_000, overscanPx: 0 });
     const loose = range({ viewportTop: 50_000, overscanPx: 900 });

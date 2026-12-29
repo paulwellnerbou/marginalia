@@ -35,8 +35,13 @@ export interface WindowedList {
 export interface WindowedListOptions {
   /** Keys of every row, in render order. */
   keys: readonly string[];
-  /** Assumed height of a row that has not been measured yet. */
-  estimateHeight: number;
+  /**
+   * Assumed height of a row that has not been measured yet. Rows of very
+   * different heights want a function (keep it stable between renders):
+   * wherever the browser does no scroll anchoring, a wrong guess moves the
+   * list under a reader scrolling up into rows never rendered.
+   */
+  estimateHeight: number | ((index: number, width: number) => number);
   /** Element containing the rows; its scrolling ancestor drives the window. */
   rootRef: React.RefObject<HTMLElement | null>;
   /**
@@ -93,9 +98,14 @@ export function useWindowedList({
   const [measurementVersion, bumpMeasured] = useState(0);
   const elements = useRef(new Map<string, HTMLElement>());
   const rowObserver = useRef<ResizeObserver | null>(null);
-  const [viewport, setViewport] = useState({ top: 0, height: 0 });
+  const [viewport, setViewport] = useState({ top: 0, height: 0, width: 0 });
   const windowed = keys.length > threshold;
+  // A flat guess is worse than a height measured at another width, so only
+  // per-row estimates replace the measurements a resize made stale.
+  const estimatesPerRow = typeof estimateHeight === 'function';
   const syncViewport = useRef<(() => void) | null>(null);
+  /** List width the remembered heights belong to. */
+  const measuredWidth = useRef(0);
 
   // Coalesce measurements taken during one commit into a single re-render;
   // without it, a screenful of rows reporting their heights would each
@@ -174,10 +184,19 @@ export function useWindowedList({
     // list. Constant while the list sits where it is, so it is measured
     // rather than recomputed per scroll event.
     let listOffset = 0;
+    let width = 0;
     const measureOffset = () => {
       const rootTop = root.getBoundingClientRect().top;
       const scrollerTop = isPageScroller ? 0 : scroller.getBoundingClientRect().top;
       listOffset = rootTop - scrollerTop + scroller.scrollTop;
+      width = root.clientWidth;
+      if (width === 0 || width === measuredWidth.current) return;
+      if (estimatesPerRow && measuredWidth.current !== 0) {
+        for (const key of heights.current.keys()) {
+          if (!elements.current.has(key)) heights.current.delete(key);
+        }
+      }
+      measuredWidth.current = width;
     };
 
     let lastTop = Number.NaN;
@@ -191,7 +210,11 @@ export function useWindowedList({
       if (Math.abs(top - lastTop) < 8 && height === lastHeight) return;
       lastTop = top;
       lastHeight = height;
-      setViewport((prev) => (prev.top === top && prev.height === height ? prev : { top, height }));
+      setViewport((prev) =>
+        prev.top === top && prev.height === height && prev.width === width
+          ? prev
+          : { top, height, width },
+      );
     };
     const onResize = () => {
       measureOffset();
@@ -214,7 +237,7 @@ export function useWindowedList({
       window.removeEventListener('resize', onResize);
       ro.disconnect();
     };
-  }, [windowed, rootRef, keys.length]);
+  }, [windowed, rootRef, keys.length, estimatesPerRow]);
 
   // A background update can move the rows below a taller orphan section,
   // clamp scrollTop, or complete a focus jump without a scroll event yet.
@@ -242,6 +265,15 @@ export function useWindowedList({
     setViewport((v) => (v.top === 0 ? v : { ...v, top: 0 }));
   }, [resetToken, rootRef]);
 
+  // Kept apart from the range below, which is recomputed on every scroll.
+  const estimates = useMemo(
+    () =>
+      typeof estimateHeight === 'number'
+        ? estimateHeight
+        : keys.map((_, i) => estimateHeight(i, viewport.width)),
+    [estimateHeight, keys, viewport.width],
+  );
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: measurementVersion tracks the mutable height cache.
   return useMemo<WindowedList>(() => {
     if (!windowed) {
@@ -250,23 +282,14 @@ export function useWindowedList({
     const range = windowedRange({
       keys,
       heights: heights.current,
-      estimateHeight,
+      estimateHeight: estimates,
       viewportTop: viewport.top,
       viewportHeight: viewport.height,
       overscanPx,
       pinnedKey,
     });
     return { ...range, measure };
-  }, [
-    windowed,
-    keys,
-    estimateHeight,
-    viewport,
-    overscanPx,
-    pinnedKey,
-    measure,
-    measurementVersion,
-  ]);
+  }, [windowed, keys, estimates, viewport, overscanPx, pinnedKey, measure, measurementVersion]);
 }
 
 /** Re-export for tests that need the same fallback the hook uses. */
