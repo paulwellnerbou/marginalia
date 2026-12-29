@@ -20,8 +20,13 @@ const TIMESTAMP_MAX = 120;
 /** East Asian text: set about two Latin characters wide, and broken between any two. */
 const WIDE =
   '\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3000-\\u303f\\uff01-\\uff60';
-const STARTS_WIDE = new RegExp(`^[${WIDE}]`, 'u');
+const WIDE_CHARS = new RegExp(`[${WIDE}]`, 'gu');
 const CHUNKS = new RegExp(`[${WIDE}][\\s-]*|[^\\s\\-${WIDE}]+[\\s-]*|[\\s-]+`, 'gu');
+
+/** Width of `text`, in Latin characters. */
+function textLength(text: string): number {
+  return text.length + (text.match(WIDE_CHARS)?.length ?? 0);
+}
 
 /** Lines `text` takes when broken where the browser would break it. */
 export function lines(text: string, charWidth: number, column: number): number {
@@ -29,12 +34,11 @@ export function lines(text: string, charWidth: number, column: number): number {
   let count = 1;
   let used = 0;
   for (const chunk of text.match(CHUNKS) ?? []) {
-    const extra = STARTS_WIDE.test(chunk) ? 1 : 0;
-    if (used > 0 && used + chunk.trimEnd().length + extra > perLine) {
+    if (used > 0 && used + textLength(chunk.trimEnd()) > perLine) {
       count += 1;
       used = 0;
     }
-    used += chunk.length + extra;
+    used += textLength(chunk);
   }
   return count;
 }
@@ -47,9 +51,9 @@ export function oidText(oid: string): string {
 /** Height of a row's heading, whose timestamp wraps below the title when there is no room. */
 export function headingHeight(title: string, timestamp: number, column: number): number {
   const height = HEADING_LINE * lines(title, HEADING_CHAR, column);
-  const room = column - title.length * HEADING_CHAR - HEADING_GAP;
+  const room = column - textLength(title) * HEADING_CHAR - HEADING_GAP;
   if (room >= TIMESTAMP_MAX) return height;
   const text = formatTimestamp(timestamp);
-  if (text.length * TEXT_CHAR <= Math.max(room, 0)) return height;
+  if (textLength(text) * TEXT_CHAR <= Math.max(room, 0)) return height;
   return height + HEADING_GAP + SMALL_LINE * lines(text, TEXT_CHAR, column);
 }

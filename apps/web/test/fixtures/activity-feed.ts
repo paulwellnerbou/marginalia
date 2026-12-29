@@ -7,6 +7,7 @@ const NAMES = [
   'Reviewer',
   'Maria Fernanda Gutierrez',
   'Dr. Annemarie Hollenstein-Bruckner, second reader',
+  '山田花子と北部編集部の皆さん',
   'The Northern Editorial Working Group for Long Manuscripts and Translated Fiction',
 ];
 const name = (i: number) => NAMES[i % NAMES.length] ?? 'Reviewer';
