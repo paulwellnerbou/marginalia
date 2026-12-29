@@ -14,6 +14,7 @@ import { formatTimestamp, formatTimestampLong } from '../lib/format-time.js';
 import { describeEntry, historyActorLabel, shortOid } from '../lib/history-format.js';
 import { reportError } from '../lib/log.js';
 import { ACTIVITY_QUOTE_MAX, estimateActivityHeight } from './activityRowHeight.js';
+import { activityActorName, activityDescription } from './activityText.js';
 import { DiffDialog } from './DiffDialog.js';
 import { InlineAvatar } from './inline-comments/InlineAvatar.js';
 import { useWindowedList } from './inline-comments/useWindowedList.js';
@@ -263,9 +264,12 @@ export function ActivityList({
   }
 
   function renderActivity(activity: Activity, borderStyle: string | undefined) {
+    // Shared with the height estimate, which must wrap the same text.
+    const name = activityActorName(activity);
+    const description = activityDescription(activity);
+
     if (activity.kind === 'history') {
       const { entry } = activity;
-      const actorName = historyActorLabel(entry.actor.display_name, entry.actor.client_id);
       const proposal = entry.proposal;
       const proposalAuthor = proposal
         ? historyActorLabel(proposal.author.display_name, proposal.author.client_id)
@@ -283,23 +287,19 @@ export function ActivityList({
           <Flex align="start" gap="3" justify="between">
             <Flex align="start" gap="2" style={{ flex: 1, minWidth: 0 }}>
               <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-                <InlineAvatar
-                  name={actorName}
-                  seed={entry.actor.client_id || actorName}
-                  size="md"
-                />
+                <InlineAvatar name={name} seed={entry.actor.client_id || name} size="md" />
               </Box>
               <Box style={{ flex: 1, minWidth: 0 }}>
                 <Flex align="baseline" gap="2" wrap="wrap">
                   <Text size="2" weight="medium">
-                    {actorName}
+                    {name}
                   </Text>
                   <Text size="1" color="gray" title={formatTimestampLong(entry.timestamp)}>
                     {formatTimestamp(entry.timestamp)}
                   </Text>
                 </Flex>
                 <Text size="1" color="gray">
-                  {describeEntry(entry)} <Code size="1">{shortOid(entry.oid)}</Code>
+                  {description} <Code size="1">{shortOid(entry.oid)}</Code>
                 </Text>
                 {proposal ? (
                   <Flex direction="column" gap="1" mt="2">
@@ -356,9 +356,7 @@ export function ActivityList({
 
     if (activity.kind === 'thread') {
       const { thread } = activity;
-      const isProposal = thread.proposal !== null;
       const comment = thread.comments[0];
-      const actionText = isProposal ? 'Proposed a change' : 'Started a thread';
       const quoteText = formatAnchorQuote(thread.anchor.quote, ACTIVITY_QUOTE_MAX);
 
       return (
@@ -372,23 +370,19 @@ export function ActivityList({
         >
           <Flex align="start" gap="3">
             <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-              <InlineAvatar
-                name={comment.author.display_name}
-                seed={comment.author.client_id}
-                size="md"
-              />
+              <InlineAvatar name={name} seed={comment.author.client_id} size="md" />
             </Box>
             <Box style={{ flex: 1, minWidth: 0 }}>
               <Flex align="baseline" gap="2" wrap="wrap">
                 <Text size="2" weight="medium">
-                  {comment.author.display_name}
+                  {name}
                 </Text>
                 <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
                   {formatTimestamp(activity.timestamp)}
                 </Text>
               </Flex>
               <Text size="1" color="gray">
-                {actionText}
+                {description}
               </Text>
               {quoteText ? (
                 <Text
@@ -413,8 +407,6 @@ export function ActivityList({
 
     if (activity.kind === 'reply') {
       const { thread, comment } = activity;
-      const isProposal = thread.proposal !== null;
-      const threadAuthorName = thread.comments[0].author.display_name || 'someone';
 
       return (
         <Flex
@@ -427,23 +419,19 @@ export function ActivityList({
         >
           <Flex align="start" gap="3">
             <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-              <InlineAvatar
-                name={comment.author.display_name}
-                seed={comment.author.client_id}
-                size="md"
-              />
+              <InlineAvatar name={name} seed={comment.author.client_id} size="md" />
             </Box>
             <Box style={{ flex: 1, minWidth: 0 }}>
               <Flex align="baseline" gap="2" wrap="wrap">
                 <Text size="2" weight="medium">
-                  {comment.author.display_name}
+                  {name}
                 </Text>
                 <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
                   {formatTimestamp(activity.timestamp)}
                 </Text>
               </Flex>
               <Text size="1" color="gray">
-                Replied to {isProposal ? 'proposal' : 'thread'} by {threadAuthorName}
+                {description}
               </Text>
             </Box>
           </Flex>
@@ -452,18 +440,9 @@ export function ActivityList({
     }
 
     if (activity.kind === 'edit') {
-      const { thread, comment, edit } = activity;
-      const isProposal = thread.proposal !== null;
-      const name = edit.by_name || 'Unknown';
+      const { thread, comment } = activity;
       // Same avatar colour as the author's other rows when they edited it themselves.
       const seed = name === comment.author.display_name ? comment.author.client_id : name;
-      const threadAuthorName = thread.comments[0].author.display_name || 'someone';
-      const text =
-        comment.id === thread.id
-          ? isProposal
-            ? 'Edited proposal'
-            : 'Edited thread'
-          : `Edited reply to ${isProposal ? 'proposal' : 'thread'} by ${threadAuthorName}`;
 
       return (
         <Flex
@@ -488,7 +467,7 @@ export function ActivityList({
                 </Text>
               </Flex>
               <Text size="1" color="gray">
-                {text}
+                {description}
               </Text>
             </Box>
           </Flex>
@@ -497,12 +476,7 @@ export function ActivityList({
     }
 
     if (activity.kind === 'resolution') {
-      const { thread, resolution } = activity;
-      let text = 'Resolved thread';
-      if (resolution.kind === 'accept') text = 'Accepted proposal';
-      if (resolution.kind === 'reject') text = 'Rejected proposal';
-
-      const name = resolution.by_name || 'Unknown';
+      const { thread } = activity;
 
       return (
         <Flex
@@ -527,7 +501,7 @@ export function ActivityList({
                 </Text>
               </Flex>
               <Text size="1" color="gray">
-                {text}
+                {description}
               </Text>
             </Box>
           </Flex>

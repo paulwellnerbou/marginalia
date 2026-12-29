@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Browser, chromium, type Page } from 'playwright';
+import { mixedHistory } from './fixtures/activity-feed.js';
 
 // A real layout engine: which rows are on screen is the thing under test.
 describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
@@ -41,6 +42,8 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
         fetch(req) {
           const path = new URL(req.url).pathname;
           if (path === '/api/documents/test/history') return Response.json({ history: [] });
+          if (path === '/api/documents/mixed/history')
+            return Response.json({ history: mixedHistory(300) });
           if (path === '/fixture.js')
             return new Response(script, { headers: { 'Content-Type': 'text/javascript' } });
           if (path === '/app.css')
@@ -153,6 +156,15 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
       await page.addStyleTag({ content: '* { overflow-anchor: none !important; }' });
       await scrollTo(0.5);
       expect(await worstJumpScrollingUp(40)).toBeLessThanOrEqual(17);
+    });
+
+    test('rows with long names wrap in the estimate as they do on screen', async () => {
+      await open('?mixed&count=300');
+      await page.addStyleTag({
+        content: '* { overflow-anchor: none !important; } #scroller { width: 320px !important; }',
+      });
+      await scrollTo(0.5);
+      expect(await worstJumpScrollingUp(60)).toBeLessThanOrEqual(17);
     });
 
     test('rows measured before a resize are estimated afresh after it', async () => {

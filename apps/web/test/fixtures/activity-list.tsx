@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { ActivityList } from '../../src/components/ActivityList.js';
 import type { Thread } from '../../src/lib/api.js';
+import { mixedThreads } from './activity-feed.js';
 import { thread } from './thread.js';
 
 /** Later threads are newer, so they list first. Each settled one adds two rows. */
@@ -20,11 +21,13 @@ function settled(i: number): Thread {
 }
 
 const count = Number(new URLSearchParams(location.search).get('count') ?? 1000);
+/** Every kind of row, with names of all lengths, instead of plain settled threads. */
+const mixed = new URLSearchParams(location.search).has('mixed');
 const opened: string[] = [];
 
 function Fixture() {
   const [threads, setThreads] = useState(() =>
-    Array.from({ length: count }, (_, i) => settled(i + 1)),
+    mixed ? mixedThreads(count) : Array.from({ length: count }, (_, i) => settled(i + 1)),
   );
   Object.assign(window, {
     opened,
@@ -33,7 +36,12 @@ function Fixture() {
     },
   });
   return (
-    <ActivityList uid="test" version={0} threads={threads} onOpenThread={(id) => opened.push(id)} />
+    <ActivityList
+      uid={mixed ? 'mixed' : 'test'}
+      version={0}
+      threads={threads}
+      onOpenThread={(id) => opened.push(id)}
+    />
   );
 }
 
