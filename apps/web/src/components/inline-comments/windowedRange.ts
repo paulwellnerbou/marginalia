@@ -15,8 +15,8 @@ export interface WindowedRangeInput {
   keys: readonly string[];
   /** Measured heights, by key. Rows absent here use `estimateHeight`. */
   heights: ReadonlyMap<string, number>;
-  /** Assumed height of a row that has not been measured yet. */
-  estimateHeight: number;
+  /** Assumed height of a row not measured yet: one for all, or one per row. */
+  estimateHeight: number | readonly number[];
   /** Where the viewport starts, in the list's own coordinates. */
   viewportTop: number;
   /** How tall the viewport is. */
@@ -49,9 +49,11 @@ export function windowedRange({
 }: WindowedRangeInput): WindowedRange {
   if (keys.length === 0) return { start: 0, end: 0, padTop: 0, padBottom: 0 };
 
+  const estimateAt = (i: number) =>
+    typeof estimateHeight === 'number' ? estimateHeight : (estimateHeight[i] ?? 0);
   const heightAt = (i: number) => {
     const key = keys[i];
-    return (key === undefined ? undefined : heights.get(key)) ?? estimateHeight;
+    return (key === undefined ? undefined : heights.get(key)) ?? estimateAt(i);
   };
 
   // Walk the rows once, accumulating offsets, to find the first and last

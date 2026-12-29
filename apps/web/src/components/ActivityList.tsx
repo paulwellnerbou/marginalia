@@ -1,5 +1,5 @@
 import { AlertDialog, Box, Button, Code, Flex, Text } from '@radix-ui/themes';
-import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatAnchorQuote } from '../lib/anchor-quote.js';
 import {
   type Comment,
@@ -13,8 +13,11 @@ import {
 import { formatTimestamp, formatTimestampLong } from '../lib/format-time.js';
 import { describeEntry, historyActorLabel, shortOid } from '../lib/history-format.js';
 import { reportError } from '../lib/log.js';
+import { ACTIVITY_QUOTE_MAX, estimateActivityHeight } from './activityRowHeight.js';
+import { activityActorName, activityDescription } from './activityText.js';
 import { DiffDialog } from './DiffDialog.js';
 import { InlineAvatar } from './inline-comments/InlineAvatar.js';
+import { useWindowedList } from './inline-comments/useWindowedList.js';
 import { ShowDiffButton } from './ShowDiffButton.js';
 
 function buildRowProps(
@@ -99,6 +102,7 @@ export function ActivityList({
   const [selectedDiff, setSelectedDiff] = useState<SelectedDiff | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const diffRequestToken = useRef(0);
+  const rowsRef = useRef<HTMLDivElement>(null);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: version is the explicit refetch trigger so a save bumps it and we re-pull history.
   useEffect(() => {
@@ -195,6 +199,23 @@ export function ActivityList({
     return items;
   }, [historyEntries, threads]);
 
+  // The feed lists every comment, reply and resolution the document ever had;
+  // rendered whole, each click on the page pays for all of them.
+  const activityKeys = useMemo(() => activities.map((a) => a.id), [activities]);
+  const showRevert = canRevert && onRevertEdit !== undefined;
+  const estimateHeight = useCallback(
+    (index: number, width: number) => {
+      const activity = activities[index];
+      return activity ? estimateActivityHeight(activity, width, showRevert) : 0;
+    },
+    [activities, showRevert],
+  );
+  const win = useWindowedList({
+    keys: activityKeys,
+    estimateHeight,
+    rootRef: rowsRef,
+  });
+
   async function handleShowDiff(entry: HistoryEntry): Promise<void> {
     if (loadingDiffOid || revertingOid) return;
 
@@ -242,6 +263,255 @@ export function ActivityList({
     }
   }
 
+  function renderActivity(activity: Activity, borderStyle: string | undefined) {
+    // Shared with the height estimate, which must wrap the same text.
+    const name = activityActorName(activity);
+    const description = activityDescription(activity);
+
+    if (activity.kind === 'history') {
+      const { entry } = activity;
+      const proposal = entry.proposal;
+      const proposalAuthor = proposal
+        ? historyActorLabel(proposal.author.display_name, proposal.author.client_id)
+        : 'Unknown user';
+
+      return (
+        <Flex
+          direction="column"
+          gap="2"
+          pb="4"
+          mb="4"
+          className="history-entry"
+          {...buildRowProps(proposal?.id, onOpenThread, borderStyle)}
+        >
+          <Flex align="start" gap="3" justify="between">
+            <Flex align="start" gap="2" style={{ flex: 1, minWidth: 0 }}>
+              <Box style={{ flexShrink: 0, marginTop: '2px' }}>
+                <InlineAvatar name={name} seed={entry.actor.client_id || name} size="md" />
+              </Box>
+              <Box style={{ flex: 1, minWidth: 0 }}>
+                <Flex align="baseline" gap="2" wrap="wrap">
+                  <Text size="2" weight="medium">
+                    {name}
+                  </Text>
+                  <Text size="1" color="gray" title={formatTimestampLong(entry.timestamp)}>
+                    {formatTimestamp(entry.timestamp)}
+                  </Text>
+                </Flex>
+                <Text size="1" color="gray">
+                  {description} <Code size="1">{shortOid(entry.oid)}</Code>
+                </Text>
+                {proposal ? (
+                  <Flex direction="column" gap="1" mt="2">
+                    <Text size="1" color="gray">
+                      Proposal by {proposalAuthor}
+                    </Text>
+                    <Text size="1">“{proposal.summary}”</Text>
+                  </Flex>
+                ) : null}
+                {entry.restored_from_oid ? (
+                  <Text size="1" color="gray" mt="2">
+                    Restored from <Code size="1">{shortOid(entry.restored_from_oid)}</Code>
+                  </Text>
+                ) : null}
+                {entry.reverted_oid ? (
+                  <Text size="1" color="gray" mt="2">
+                    Reverted <Code size="1">{shortOid(entry.reverted_oid)}</Code>
+                  </Text>
+                ) : null}
+              </Box>
+            </Flex>
+            <Flex
+              gap="2"
+              wrap="wrap"
+              justify="end"
+              onClick={(e) => e.stopPropagation()}
+              style={{ flexShrink: 0 }}
+            >
+              <ShowDiffButton
+                onClick={() => void handleShowDiff(entry)}
+                disabled={loadingDiffOid !== null || revertingOid !== null}
+                loading={loadingDiffOid === entry.oid}
+              />
+              {canRevert && entry.action === 'update' && onRevertEdit ? (
+                <Button
+                  size="1"
+                  variant="soft"
+                  color="amber"
+                  title="Undo this plain edit with git"
+                  onClick={() => {
+                    setRevertError(null);
+                    setRevertTarget(entry);
+                  }}
+                  disabled={loadingDiffOid !== null || revertingOid !== null}
+                >
+                  {revertingOid === entry.oid ? 'Reverting…' : 'Revert'}
+                </Button>
+              ) : null}
+            </Flex>
+          </Flex>
+        </Flex>
+      );
+    }
+
+    if (activity.kind === 'thread') {
+      const { thread } = activity;
+      const comment = thread.comments[0];
+      const quoteText = formatAnchorQuote(thread.anchor.quote, ACTIVITY_QUOTE_MAX);
+
+      return (
+        <Flex
+          direction="column"
+          gap="2"
+          pb="4"
+          mb="4"
+          className="history-entry"
+          {...buildRowProps(thread.id, onOpenThread, borderStyle)}
+        >
+          <Flex align="start" gap="3">
+            <Box style={{ flexShrink: 0, marginTop: '2px' }}>
+              <InlineAvatar name={name} seed={comment.author.client_id} size="md" />
+            </Box>
+            <Box style={{ flex: 1, minWidth: 0 }}>
+              <Flex align="baseline" gap="2" wrap="wrap">
+                <Text size="2" weight="medium">
+                  {name}
+                </Text>
+                <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
+                  {formatTimestamp(activity.timestamp)}
+                </Text>
+              </Flex>
+              <Text size="1" color="gray">
+                {description}
+              </Text>
+              {quoteText ? (
+                <Text
+                  size="1"
+                  color="gray"
+                  mt="1"
+                  as="p"
+                  style={{
+                    borderLeft: '2px solid var(--gray-a4)',
+                    paddingLeft: '8px',
+                    fontStyle: 'italic',
+                  }}
+                >
+                  "{quoteText}"
+                </Text>
+              ) : null}
+            </Box>
+          </Flex>
+        </Flex>
+      );
+    }
+
+    if (activity.kind === 'reply') {
+      const { thread, comment } = activity;
+
+      return (
+        <Flex
+          direction="column"
+          gap="2"
+          pb="4"
+          mb="4"
+          className="history-entry"
+          {...buildRowProps(thread.id, onOpenThread, borderStyle)}
+        >
+          <Flex align="start" gap="3">
+            <Box style={{ flexShrink: 0, marginTop: '2px' }}>
+              <InlineAvatar name={name} seed={comment.author.client_id} size="md" />
+            </Box>
+            <Box style={{ flex: 1, minWidth: 0 }}>
+              <Flex align="baseline" gap="2" wrap="wrap">
+                <Text size="2" weight="medium">
+                  {name}
+                </Text>
+                <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
+                  {formatTimestamp(activity.timestamp)}
+                </Text>
+              </Flex>
+              <Text size="1" color="gray">
+                {description}
+              </Text>
+            </Box>
+          </Flex>
+        </Flex>
+      );
+    }
+
+    if (activity.kind === 'edit') {
+      const { thread, comment } = activity;
+      // Same avatar colour as the author's other rows when they edited it themselves.
+      const seed = name === comment.author.display_name ? comment.author.client_id : name;
+
+      return (
+        <Flex
+          direction="column"
+          gap="2"
+          pb="4"
+          mb="4"
+          className="history-entry"
+          {...buildRowProps(thread.id, onOpenThread, borderStyle)}
+        >
+          <Flex align="start" gap="3">
+            <Box style={{ flexShrink: 0, marginTop: '2px' }}>
+              <InlineAvatar name={name} seed={seed} size="md" />
+            </Box>
+            <Box style={{ flex: 1, minWidth: 0 }}>
+              <Flex align="baseline" gap="2" wrap="wrap">
+                <Text size="2" weight="medium">
+                  {name}
+                </Text>
+                <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
+                  {formatTimestamp(activity.timestamp)}
+                </Text>
+              </Flex>
+              <Text size="1" color="gray">
+                {description}
+              </Text>
+            </Box>
+          </Flex>
+        </Flex>
+      );
+    }
+
+    if (activity.kind === 'resolution') {
+      const { thread } = activity;
+
+      return (
+        <Flex
+          direction="column"
+          gap="2"
+          pb="4"
+          mb="4"
+          className="history-entry"
+          {...buildRowProps(thread.id, onOpenThread, borderStyle)}
+        >
+          <Flex align="start" gap="3">
+            <Box style={{ flexShrink: 0, marginTop: '2px' }}>
+              <InlineAvatar name={name} seed={name} size="md" />
+            </Box>
+            <Box style={{ flex: 1, minWidth: 0 }}>
+              <Flex align="baseline" gap="2" wrap="wrap">
+                <Text size="2" weight="medium">
+                  {name}
+                </Text>
+                <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
+                  {formatTimestamp(activity.timestamp)}
+                </Text>
+              </Flex>
+              <Text size="1" color="gray">
+                {description}
+              </Text>
+            </Box>
+          </Flex>
+        </Flex>
+      );
+    }
+
+    return null;
+  }
+
   if (loadError)
     return (
       <Box p="3">
@@ -285,289 +555,23 @@ export function ActivityList({
             </Text>
           </Box>
         ) : null}
-        {activities.map((activity, index) => {
-          const isLast = index === activities.length - 1;
-          const borderStyle = isLast ? undefined : '1px solid var(--gray-a4)';
-
-          if (activity.kind === 'history') {
-            const { entry } = activity;
-            const actorName = historyActorLabel(entry.actor.display_name, entry.actor.client_id);
-            const proposal = entry.proposal;
-            const proposalAuthor = proposal
-              ? historyActorLabel(proposal.author.display_name, proposal.author.client_id)
-              : 'Unknown user';
-
+        <div ref={rowsRef}>
+          {win.padTop > 0 && <div style={{ height: win.padTop }} aria-hidden="true" />}
+          {activities.slice(win.start, win.end).map((activity, i) => {
+            const isLast = win.start + i === activities.length - 1;
             return (
-              <Flex
+              // flow-root keeps the row's bottom margin inside the measured height.
+              <div
                 key={activity.id}
-                direction="column"
-                gap="2"
-                pb="4"
-                mb="4"
-                className="history-entry"
-                {...buildRowProps(proposal?.id, onOpenThread, borderStyle)}
+                ref={win.measure(activity.id)}
+                style={{ display: 'flow-root' }}
               >
-                <Flex align="start" gap="3" justify="between">
-                  <Flex align="start" gap="2" style={{ flex: 1, minWidth: 0 }}>
-                    <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-                      <InlineAvatar
-                        name={actorName}
-                        seed={entry.actor.client_id || actorName}
-                        size="md"
-                      />
-                    </Box>
-                    <Box style={{ flex: 1, minWidth: 0 }}>
-                      <Flex align="baseline" gap="2" wrap="wrap">
-                        <Text size="2" weight="medium">
-                          {actorName}
-                        </Text>
-                        <Text size="1" color="gray" title={formatTimestampLong(entry.timestamp)}>
-                          {formatTimestamp(entry.timestamp)}
-                        </Text>
-                      </Flex>
-                      <Text size="1" color="gray">
-                        {describeEntry(entry)} <Code size="1">{shortOid(entry.oid)}</Code>
-                      </Text>
-                      {proposal ? (
-                        <Flex direction="column" gap="1" mt="2">
-                          <Text size="1" color="gray">
-                            Proposal by {proposalAuthor}
-                          </Text>
-                          <Text size="1">“{proposal.summary}”</Text>
-                        </Flex>
-                      ) : null}
-                      {entry.restored_from_oid ? (
-                        <Text size="1" color="gray" mt="2">
-                          Restored from <Code size="1">{shortOid(entry.restored_from_oid)}</Code>
-                        </Text>
-                      ) : null}
-                      {entry.reverted_oid ? (
-                        <Text size="1" color="gray" mt="2">
-                          Reverted <Code size="1">{shortOid(entry.reverted_oid)}</Code>
-                        </Text>
-                      ) : null}
-                    </Box>
-                  </Flex>
-                  <Flex
-                    gap="2"
-                    wrap="wrap"
-                    justify="end"
-                    onClick={(e) => e.stopPropagation()}
-                    style={{ flexShrink: 0 }}
-                  >
-                    <ShowDiffButton
-                      onClick={() => void handleShowDiff(entry)}
-                      disabled={loadingDiffOid !== null || revertingOid !== null}
-                      loading={loadingDiffOid === entry.oid}
-                    />
-                    {canRevert && entry.action === 'update' && onRevertEdit ? (
-                      <Button
-                        size="1"
-                        variant="soft"
-                        color="amber"
-                        title="Undo this plain edit with git"
-                        onClick={() => {
-                          setRevertError(null);
-                          setRevertTarget(entry);
-                        }}
-                        disabled={loadingDiffOid !== null || revertingOid !== null}
-                      >
-                        {revertingOid === entry.oid ? 'Reverting…' : 'Revert'}
-                      </Button>
-                    ) : null}
-                  </Flex>
-                </Flex>
-              </Flex>
+                {renderActivity(activity, isLast ? undefined : '1px solid var(--gray-a4)')}
+              </div>
             );
-          }
-
-          if (activity.kind === 'thread') {
-            const { thread } = activity;
-            const isProposal = thread.proposal !== null;
-            const comment = thread.comments[0];
-            const actionText = isProposal ? 'Proposed a change' : 'Started a thread';
-            const quoteText = formatAnchorQuote(thread.anchor.quote, 180);
-
-            return (
-              <Flex
-                key={activity.id}
-                direction="column"
-                gap="2"
-                pb="4"
-                mb="4"
-                className="history-entry"
-                {...buildRowProps(thread.id, onOpenThread, borderStyle)}
-              >
-                <Flex align="start" gap="3">
-                  <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-                    <InlineAvatar
-                      name={comment.author.display_name}
-                      seed={comment.author.client_id}
-                      size="md"
-                    />
-                  </Box>
-                  <Box style={{ flex: 1, minWidth: 0 }}>
-                    <Flex align="baseline" gap="2" wrap="wrap">
-                      <Text size="2" weight="medium">
-                        {comment.author.display_name}
-                      </Text>
-                      <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
-                        {formatTimestamp(activity.timestamp)}
-                      </Text>
-                    </Flex>
-                    <Text size="1" color="gray">
-                      {actionText}
-                    </Text>
-                    {quoteText ? (
-                      <Text
-                        size="1"
-                        color="gray"
-                        mt="1"
-                        as="p"
-                        style={{
-                          borderLeft: '2px solid var(--gray-a4)',
-                          paddingLeft: '8px',
-                          fontStyle: 'italic',
-                        }}
-                      >
-                        "{quoteText}"
-                      </Text>
-                    ) : null}
-                  </Box>
-                </Flex>
-              </Flex>
-            );
-          }
-
-          if (activity.kind === 'reply') {
-            const { thread, comment } = activity;
-            const isProposal = thread.proposal !== null;
-            const threadAuthorName = thread.comments[0].author.display_name || 'someone';
-
-            return (
-              <Flex
-                key={activity.id}
-                direction="column"
-                gap="2"
-                pb="4"
-                mb="4"
-                className="history-entry"
-                {...buildRowProps(thread.id, onOpenThread, borderStyle)}
-              >
-                <Flex align="start" gap="3">
-                  <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-                    <InlineAvatar
-                      name={comment.author.display_name}
-                      seed={comment.author.client_id}
-                      size="md"
-                    />
-                  </Box>
-                  <Box style={{ flex: 1, minWidth: 0 }}>
-                    <Flex align="baseline" gap="2" wrap="wrap">
-                      <Text size="2" weight="medium">
-                        {comment.author.display_name}
-                      </Text>
-                      <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
-                        {formatTimestamp(activity.timestamp)}
-                      </Text>
-                    </Flex>
-                    <Text size="1" color="gray">
-                      Replied to {isProposal ? 'proposal' : 'thread'} by {threadAuthorName}
-                    </Text>
-                  </Box>
-                </Flex>
-              </Flex>
-            );
-          }
-
-          if (activity.kind === 'edit') {
-            const { thread, comment, edit } = activity;
-            const isProposal = thread.proposal !== null;
-            const name = edit.by_name || 'Unknown';
-            // Same avatar colour as the author's other rows when they edited it themselves.
-            const seed = name === comment.author.display_name ? comment.author.client_id : name;
-            const threadAuthorName = thread.comments[0].author.display_name || 'someone';
-            const text =
-              comment.id === thread.id
-                ? isProposal
-                  ? 'Edited proposal'
-                  : 'Edited thread'
-                : `Edited reply to ${isProposal ? 'proposal' : 'thread'} by ${threadAuthorName}`;
-
-            return (
-              <Flex
-                key={activity.id}
-                direction="column"
-                gap="2"
-                pb="4"
-                mb="4"
-                className="history-entry"
-                {...buildRowProps(thread.id, onOpenThread, borderStyle)}
-              >
-                <Flex align="start" gap="3">
-                  <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-                    <InlineAvatar name={name} seed={seed} size="md" />
-                  </Box>
-                  <Box style={{ flex: 1, minWidth: 0 }}>
-                    <Flex align="baseline" gap="2" wrap="wrap">
-                      <Text size="2" weight="medium">
-                        {name}
-                      </Text>
-                      <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
-                        {formatTimestamp(activity.timestamp)}
-                      </Text>
-                    </Flex>
-                    <Text size="1" color="gray">
-                      {text}
-                    </Text>
-                  </Box>
-                </Flex>
-              </Flex>
-            );
-          }
-
-          if (activity.kind === 'resolution') {
-            const { thread, resolution } = activity;
-            let text = 'Resolved thread';
-            if (resolution.kind === 'accept') text = 'Accepted proposal';
-            if (resolution.kind === 'reject') text = 'Rejected proposal';
-
-            const name = resolution.by_name || 'Unknown';
-
-            return (
-              <Flex
-                key={activity.id}
-                direction="column"
-                gap="2"
-                pb="4"
-                mb="4"
-                className="history-entry"
-                {...buildRowProps(thread.id, onOpenThread, borderStyle)}
-              >
-                <Flex align="start" gap="3">
-                  <Box style={{ flexShrink: 0, marginTop: '2px' }}>
-                    <InlineAvatar name={name} seed={name} size="md" />
-                  </Box>
-                  <Box style={{ flex: 1, minWidth: 0 }}>
-                    <Flex align="baseline" gap="2" wrap="wrap">
-                      <Text size="2" weight="medium">
-                        {name}
-                      </Text>
-                      <Text size="1" color="gray" title={formatTimestampLong(activity.timestamp)}>
-                        {formatTimestamp(activity.timestamp)}
-                      </Text>
-                    </Flex>
-                    <Text size="1" color="gray">
-                      {text}
-                    </Text>
-                  </Box>
-                </Flex>
-              </Flex>
-            );
-          }
-
-          return null;
-        })}
+          })}
+          {win.padBottom > 0 && <div style={{ height: win.padBottom }} aria-hidden="true" />}
+        </div>
       </Box>
 
       <DiffDialog
