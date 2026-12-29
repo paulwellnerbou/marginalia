@@ -26,3 +26,14 @@ export function historyActorLabel(displayName: string | null, clientId: string |
   if (clientId) return clientId.slice(0, 8);
   return 'Unknown user';
 }
+
+/** Whether an entry can be undone. An accept can only be undone while it is the newest one. */
+export function canRevertEntry(entry: HistoryEntry, isCurrent: boolean): boolean {
+  if (entry.action === 'update') return true;
+  return (
+    isCurrent &&
+    entry.action === 'accept-proposal' &&
+    entry.proposal !== null &&
+    !entry.proposal.deleted
+  );
+}

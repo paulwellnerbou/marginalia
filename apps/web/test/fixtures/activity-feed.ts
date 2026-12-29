@@ -38,7 +38,8 @@ export function mixedThreads(count: number): Thread[] {
 export function mixedHistory(count: number): HistoryEntry[] {
   const actions = ['accept-proposal', 'update', 'accept-proposal', 'restore'] as const;
   return Array.from({ length: count }, (_, i) => ({
-    oid: `${i}`.padStart(40, '0'),
+    // Distinct in the seven characters a row shows.
+    oid: `${i}`.padStart(7, '0').padEnd(40, '0'),
     action: actions[i % actions.length] ?? 'update',
     actor: { client_id: `c${i}`, display_name: name(i) },
     timestamp: i * 1000 + 400,
@@ -54,4 +55,14 @@ export function mixedHistory(count: number): HistoryEntry[] {
           }
         : null,
   }));
+}
+
+/** Proposals summarized in a script that puts no spaces between words. */
+export function unspacedHistory(count: number): HistoryEntry[] {
+  const summary = '她从后面走来却没有绕过她只是站在半个肩膀之后让大家都看见她们之间的距离'.repeat(
+    3,
+  );
+  return mixedHistory(count).map((entry) =>
+    entry.proposal ? { ...entry, proposal: { ...entry.proposal, summary } } : entry,
+  );
 }

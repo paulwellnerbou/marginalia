@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { ActivityList } from '../../src/components/ActivityList.js';
+import { HistoryList } from '../../src/components/HistoryList.js';
 import type { Thread } from '../../src/lib/api.js';
 import { mixedThreads } from './activity-feed.js';
 import { thread } from './thread.js';
@@ -20,9 +21,10 @@ function settled(i: number): Thread {
   };
 }
 
-const count = Number(new URLSearchParams(location.search).get('count') ?? 1000);
+const params = new URLSearchParams(location.search);
+const count = Number(params.get('count') ?? 1000);
 /** Every kind of row, with names of all lengths, instead of plain settled threads. */
-const mixed = new URLSearchParams(location.search).has('mixed');
+const mixed = params.has('mixed');
 const opened: string[] = [];
 
 function Fixture() {
@@ -45,12 +47,35 @@ function Fixture() {
   );
 }
 
+function HistoryFixture() {
+  const [version, setVersion] = useState(0);
+  Object.assign(window, { reload: () => flushSync(() => setVersion((v) => v + 1)) });
+  const done = async () => {};
+  return (
+    <HistoryList
+      uid={params.get('history') || 'mixed'}
+      version={version}
+      canRestore
+      onRestoreVersion={done}
+      onRevertEdit={done}
+      onRestoreAsNewDocument={done}
+      onOpenThread={(id) => opened.push(id)}
+    />
+  );
+}
+
 const app = document.getElementById('app');
 if (!app) throw new Error('Missing fixture root');
 createRoot(app).render(
   <Theme>
-    <div id="scroller" style={{ height: 600, width: 420, overflowY: 'auto' }}>
-      <Fixture />
+    <div
+      id="scroller"
+      role="tabpanel"
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: the tab panel this stands in for is focusable
+      tabIndex={0}
+      style={{ height: 600, width: 420, overflowY: 'auto' }}
+    >
+      {params.has('history') ? <HistoryFixture /> : <Fixture />}
     </div>
   </Theme>,
 );

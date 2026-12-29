@@ -1,10 +1,17 @@
 import { AlertDialog, Box, Button, Code, Flex, Text } from '@radix-ui/themes';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getDocument, getHistory, getHistoryDiff, type HistoryEntry } from '../lib/api.js';
 import { formatTimestamp, formatTimestampLong } from '../lib/format-time.js';
-import { describeEntry, historyActorLabel, shortOid } from '../lib/history-format.js';
+import {
+  canRevertEntry,
+  describeEntry,
+  historyActorLabel,
+  shortOid,
+} from '../lib/history-format.js';
 import { reportError } from '../lib/log.js';
 import { DiffDialog } from './DiffDialog.js';
+import { estimateHistoryHeight } from './historyRowHeight.js';
+import { useWindowedList } from './inline-comments/useWindowedList.js';
 import { ShowDiffButton } from './ShowDiffButton.js';
 
 interface SelectedDiff {
@@ -22,6 +29,14 @@ interface Props {
   onRevertEdit?: (entry: HistoryEntry) => Promise<void>;
   onRestoreAsNewDocument?: (oid: string) => Promise<void>;
   onOpenThread?: (threadId: string) => void;
+}
+
+/**
+ * Key a row's height is remembered under. A revision gains buttons once it is
+ * no longer the current one, so the two states must not share a height.
+ */
+function heightKey(oid: string, currentOid: string | null): string {
+  return oid === currentOid ? `current:${oid}` : oid;
 }
 
 /**
@@ -49,6 +64,7 @@ export function HistoryList({
   const [restoreTarget, setRestoreTarget] = useState<HistoryEntry | null>(null);
   const [revertTarget, setRevertTarget] = useState<HistoryEntry | null>(null);
   const diffRequestToken = useRef(0);
+  const rowsRef = useRef<HTMLDivElement>(null);
   const currentOid = entries?.[0]?.oid ?? null;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: version is the explicit refetch trigger so a save bumps it and we re-pull history.
@@ -86,7 +102,32 @@ export function HistoryList({
     setRevertTarget(null);
   }, [uid]);
 
-  const displayedEntries = useMemo(() => entries ?? [], [entries]);
+  // An error takes the rows off the page. Emptying the list with them makes
+  // the windowing attach to the new elements when they come back.
+  const displayedEntries = useMemo(() => (loadError ? [] : (entries ?? [])), [entries, loadError]);
+
+  // A long-lived document has thousands of revisions; rendered whole, each
+  // click on the page pays for all of them.
+  const entryKeys = useMemo(
+    () => displayedEntries.map((e) => heightKey(e.oid, currentOid)),
+    [displayedEntries, currentOid],
+  );
+  const canOpenThread = onOpenThread !== undefined;
+  const canRevertEdits = canRestore && onRevertEdit !== undefined;
+  const canRestoreVersions = canRestore && onRestoreVersion !== undefined;
+  const estimateHeight = useCallback(
+    (index: number, width: number) => {
+      const entry = displayedEntries[index];
+      if (!entry) return 0;
+      return estimateHistoryHeight(entry, index === 0, width, {
+        openThread: canOpenThread,
+        revert: canRevertEdits,
+        restore: canRestoreVersions,
+      });
+    },
+    [displayedEntries, canOpenThread, canRevertEdits, canRestoreVersions],
+  );
+  const win = useWindowedList({ keys: entryKeys, estimateHeight, rootRef: rowsRef });
 
   async function handleShowDiff(entry: HistoryEntry): Promise<void> {
     if (loadingDiffOid || restoringOid || openingNewDocumentOid) return;
@@ -256,140 +297,144 @@ export function HistoryList({
             </Text>
           </Box>
         ) : null}
-        {displayedEntries.map((entry) => {
-          const isCurrent = entry.oid === currentOid;
-          const canRevertChange =
-            (entry.action === 'update' ||
-              (isCurrent &&
-                entry.action === 'accept-proposal' &&
-                entry.proposal !== null &&
-                !entry.proposal.deleted)) &&
-            Boolean(onRevertEdit);
-          const revertTitle =
-            entry.action === 'accept-proposal'
-              ? 'Revert and reopen the change proposal'
-              : 'Undo this plain edit with git';
-          const actorName = historyActorLabel(entry.actor.display_name, entry.actor.client_id);
-          const proposal = entry.proposal;
-          const proposalAuthor = proposal
-            ? historyActorLabel(proposal.author.display_name, proposal.author.client_id)
-            : 'Unknown user';
+        <div ref={rowsRef}>
+          {win.padTop > 0 && <div style={{ height: win.padTop }} aria-hidden="true" />}
+          {displayedEntries.slice(win.start, win.end).map((entry) => {
+            const isCurrent = entry.oid === currentOid;
+            const revertTitle =
+              entry.action === 'accept-proposal'
+                ? 'Revert and reopen the change proposal'
+                : 'Undo this plain edit with git';
+            const actorName = historyActorLabel(entry.actor.display_name, entry.actor.client_id);
+            const proposal = entry.proposal;
+            const proposalAuthor = proposal
+              ? historyActorLabel(proposal.author.display_name, proposal.author.client_id)
+              : 'Unknown user';
 
-          return (
-            <Flex key={entry.oid} direction="column" gap="2" py="2" className="history-entry">
-              <Flex align="start" justify="between" gap="3">
-                <Box style={{ flex: 1, minWidth: 0 }}>
-                  <Flex align="baseline" gap="2" wrap="wrap">
-                    <Text size="2" weight="medium">
-                      {describeEntry(entry)}
-                    </Text>
-                    <Text size="1" color="gray" title={formatTimestampLong(entry.timestamp)}>
-                      {formatTimestamp(entry.timestamp)}
-                    </Text>
-                  </Flex>
-                  <Text size="1" color="gray">
-                    by {actorName} · <Code size="1">{shortOid(entry.oid)}</Code>
-                  </Text>
-                  {proposal ? (
-                    <Flex direction="column" gap="1" mt="2">
-                      <Text size="1" color="gray">
-                        Proposal by {proposalAuthor}
-                        {proposal.deleted ? ' · discussion deleted' : ''}
+            return (
+              <Flex
+                key={entry.oid}
+                ref={win.measure(heightKey(entry.oid, currentOid))}
+                direction="column"
+                gap="2"
+                py="2"
+                className="history-entry"
+              >
+                <Flex align="start" justify="between" gap="3">
+                  <Box style={{ flex: 1, minWidth: 0 }}>
+                    <Flex align="baseline" gap="2" wrap="wrap">
+                      <Text size="2" weight="medium">
+                        {describeEntry(entry)}
                       </Text>
-                      <Text size="1">“{proposal.summary}”</Text>
+                      <Text size="1" color="gray" title={formatTimestampLong(entry.timestamp)}>
+                        {formatTimestamp(entry.timestamp)}
+                      </Text>
                     </Flex>
-                  ) : null}
-                  {entry.restored_from_oid ? (
-                    <Text size="1" color="gray" mt="2">
-                      Restored from <Code size="1">{shortOid(entry.restored_from_oid)}</Code>
+                    <Text size="1" color="gray">
+                      by {actorName} · <Code size="1">{shortOid(entry.oid)}</Code>
                     </Text>
-                  ) : null}
-                  {entry.reverted_oid ? (
-                    <Text size="1" color="gray" mt="2">
-                      Reverted <Code size="1">{shortOid(entry.reverted_oid)}</Code>
-                    </Text>
-                  ) : null}
-                  <Flex gap="2" wrap="wrap" mt="2">
-                    <ShowDiffButton
-                      onClick={() => void handleShowDiff(entry)}
-                      disabled={
-                        loadingDiffOid !== null ||
-                        restoringOid !== null ||
-                        openingNewDocumentOid !== null
-                      }
-                      loading={loadingDiffOid === entry.oid}
-                    />
-                    {!isCurrent ? (
-                      <Button
-                        size="1"
-                        variant="soft"
-                        onClick={() => void handleCompareWithCurrent(entry)}
+                    {proposal ? (
+                      <Flex direction="column" gap="1" mt="2">
+                        <Text size="1" color="gray">
+                          Proposal by {proposalAuthor}
+                          {proposal.deleted ? ' · discussion deleted' : ''}
+                        </Text>
+                        <Text size="1">“{proposal.summary}”</Text>
+                      </Flex>
+                    ) : null}
+                    {entry.restored_from_oid ? (
+                      <Text size="1" color="gray" mt="2">
+                        Restored from <Code size="1">{shortOid(entry.restored_from_oid)}</Code>
+                      </Text>
+                    ) : null}
+                    {entry.reverted_oid ? (
+                      <Text size="1" color="gray" mt="2">
+                        Reverted <Code size="1">{shortOid(entry.reverted_oid)}</Code>
+                      </Text>
+                    ) : null}
+                    <Flex gap="2" wrap="wrap" mt="2">
+                      <ShowDiffButton
+                        onClick={() => void handleShowDiff(entry)}
                         disabled={
                           loadingDiffOid !== null ||
                           restoringOid !== null ||
                           openingNewDocumentOid !== null
                         }
-                      >
-                        Compare with current
-                      </Button>
-                    ) : null}
-                    {proposal && !proposal.deleted && onOpenThread ? (
-                      <Button
-                        size="1"
-                        variant="soft"
-                        onClick={() => onOpenThread(proposal.id)}
-                        disabled={
-                          loadingDiffOid !== null ||
-                          restoringOid !== null ||
-                          openingNewDocumentOid !== null
-                        }
-                      >
-                        Open proposal
-                      </Button>
-                    ) : null}
-                    {canRestore && canRevertChange ? (
-                      <Button
-                        size="1"
-                        variant="soft"
-                        color="amber"
-                        title={revertTitle}
-                        onClick={() => {
-                          setRestoreError(null);
-                          setRevertTarget(entry);
-                        }}
-                        disabled={
-                          loadingDiffOid !== null ||
-                          restoringOid !== null ||
-                          openingNewDocumentOid !== null
-                        }
-                      >
-                        {restoringOid === entry.oid ? 'Reverting…' : 'Revert'}
-                      </Button>
-                    ) : null}
-                    {canRestore && onRestoreVersion && !isCurrent ? (
-                      <Button
-                        size="1"
-                        variant="soft"
-                        color="amber"
-                        onClick={() => {
-                          setRestoreError(null);
-                          setRestoreTarget(entry);
-                        }}
-                        disabled={
-                          loadingDiffOid !== null ||
-                          restoringOid !== null ||
-                          openingNewDocumentOid !== null
-                        }
-                      >
-                        Restore version...
-                      </Button>
-                    ) : null}
-                  </Flex>
-                </Box>
+                        loading={loadingDiffOid === entry.oid}
+                      />
+                      {!isCurrent ? (
+                        <Button
+                          size="1"
+                          variant="soft"
+                          onClick={() => void handleCompareWithCurrent(entry)}
+                          disabled={
+                            loadingDiffOid !== null ||
+                            restoringOid !== null ||
+                            openingNewDocumentOid !== null
+                          }
+                        >
+                          Compare with current
+                        </Button>
+                      ) : null}
+                      {proposal && !proposal.deleted && onOpenThread ? (
+                        <Button
+                          size="1"
+                          variant="soft"
+                          onClick={() => onOpenThread(proposal.id)}
+                          disabled={
+                            loadingDiffOid !== null ||
+                            restoringOid !== null ||
+                            openingNewDocumentOid !== null
+                          }
+                        >
+                          Open proposal
+                        </Button>
+                      ) : null}
+                      {canRevertEdits && canRevertEntry(entry, isCurrent) ? (
+                        <Button
+                          size="1"
+                          variant="soft"
+                          color="amber"
+                          title={revertTitle}
+                          onClick={() => {
+                            setRestoreError(null);
+                            setRevertTarget(entry);
+                          }}
+                          disabled={
+                            loadingDiffOid !== null ||
+                            restoringOid !== null ||
+                            openingNewDocumentOid !== null
+                          }
+                        >
+                          {restoringOid === entry.oid ? 'Reverting…' : 'Revert'}
+                        </Button>
+                      ) : null}
+                      {canRestoreVersions && !isCurrent ? (
+                        <Button
+                          size="1"
+                          variant="soft"
+                          color="amber"
+                          onClick={() => {
+                            setRestoreError(null);
+                            setRestoreTarget(entry);
+                          }}
+                          disabled={
+                            loadingDiffOid !== null ||
+                            restoringOid !== null ||
+                            openingNewDocumentOid !== null
+                          }
+                        >
+                          Restore version...
+                        </Button>
+                      ) : null}
+                    </Flex>
+                  </Box>
+                </Flex>
               </Flex>
-            </Flex>
-          );
-        })}
+            );
+          })}
+          {win.padBottom > 0 && <div style={{ height: win.padBottom }} aria-hidden="true" />}
+        </div>
       </Box>
 
       <DiffDialog
