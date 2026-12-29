@@ -246,6 +246,23 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
       expect(await worstJumpScrollingUp(steps)).toBeLessThanOrEqual(17);
     });
 
+    test.each(['?history', '?count=1000'])(
+      'Page Down keeps scrolling after the focused row is gone (%s)',
+      async (query) => {
+        await open(query);
+        const focusable = page.locator('.history-entry button, .history-entry[role=button]');
+        await focusable.first().focus();
+        for (let i = 0; i < 8; i++) {
+          await page.keyboard.press('PageDown');
+          await page.waitForTimeout(100);
+        }
+        await page.waitForFunction(
+          () => (document.querySelector('#scroller')?.scrollTop ?? 0) > 3000,
+        );
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('scroller');
+      },
+    );
+
     test('the history still follows the scroll after a failed reload', async () => {
       await open('?history');
       await page.route('**/history', (route) => route.fulfill({ status: 500, json: {} }));
