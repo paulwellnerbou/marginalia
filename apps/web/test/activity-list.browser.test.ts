@@ -158,10 +158,10 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
       expect(await worstJumpScrollingUp(40)).toBeLessThanOrEqual(17);
     });
 
-    test('rows with long names wrap in the estimate as they do on screen', async () => {
+    test.each([320, 520])('mixed rows %dpx wide are as tall as estimated', async (width) => {
       await open('?mixed&count=300');
       await page.addStyleTag({
-        content: '* { overflow-anchor: none !important; } #scroller { width: 320px !important; }',
+        content: `* { overflow-anchor: none !important; } #scroller { width: ${width}px !important; }`,
       });
       await scrollTo(0.5);
       expect(await worstJumpScrollingUp(60)).toBeLessThanOrEqual(17);

@@ -36,12 +36,13 @@ export function mixedThreads(count: number): Thread[] {
 }
 
 export function mixedHistory(count: number): HistoryEntry[] {
+  const actions = ['accept-proposal', 'update', 'accept-proposal', 'restore'] as const;
   return Array.from({ length: count }, (_, i) => ({
     oid: `${i}`.padStart(40, '0'),
-    action: i % 2 === 0 ? 'accept-proposal' : 'update',
+    action: actions[i % actions.length] ?? 'update',
     actor: { client_id: `c${i}`, display_name: name(i) },
     timestamp: i * 1000 + 400,
-    restored_from_oid: null,
+    restored_from_oid: i % 4 === 3 ? 'a'.repeat(40) : null,
     reverted_oid: null,
     proposal:
       i % 2 === 0

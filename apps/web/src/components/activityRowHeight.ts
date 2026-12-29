@@ -73,6 +73,7 @@ export function estimateActivityHeight(
   let description = activityDescription(activity);
   if (entry) {
     description += ` ${oidText(entry.oid)}`;
+    // Rendered as inline text, so these run on from the description and wrap with it.
     if (entry.restored_from_oid) description += `Restored from ${oidText(entry.restored_from_oid)}`;
     if (entry.reverted_oid) description += `Reverted ${oidText(entry.reverted_oid)}`;
   }
