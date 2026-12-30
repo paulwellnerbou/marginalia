@@ -3,11 +3,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type Browser, chromium, type Page } from 'playwright';
-import { mixedHistory } from './fixtures/activity-feed.js';
+import { mixedHistory, unspacedHistory } from './fixtures/activity-feed.js';
 
 // A real layout engine: which rows are on screen is the thing under test.
 describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
-  'activity feed in the browser',
+  'activity feed and history in the browser',
   () => {
     let browser: Browser;
     let server: ReturnType<typeof Bun.serve>;
@@ -44,6 +44,8 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
           if (path === '/api/documents/test/history') return Response.json({ history: [] });
           if (path === '/api/documents/mixed/history')
             return Response.json({ history: mixedHistory(300) });
+          if (path === '/api/documents/unspaced/history')
+            return Response.json({ history: unspacedHistory(300) });
           if (path === '/fixture.js')
             return new Response(script, { headers: { 'Content-Type': 'text/javascript' } });
           if (path === '/app.css')
@@ -184,6 +186,93 @@ describe.if(process.env.MARGINALIA_TEST_PROFILE === 'chromium')(
     test('a short feed renders every row', async () => {
       await open('?count=20');
       expect(await rowCount()).toBe(40);
+    });
+
+    test('a long history renders only the rows near the viewport, wherever it is scrolled', async () => {
+      await open('?history');
+      await expectFilled();
+      expect(await rowCount()).toBeLessThan(80);
+      await scrollTo(0.5);
+      expect(await rowCount()).toBeLessThan(80);
+      await scrollTo(1);
+      // Rows measured on arrival can move the end; settle on it.
+      await scrollTo(1);
+      const last = page.locator('.history-entry').last();
+      expect(await last.textContent()).toContain('0000299');
+      await last.getByRole('button', { name: 'Restore version...' }).click();
+      expect(await page.getByRole('alertdialog').textContent()).toContain('0000299');
+    });
+
+    // In a narrow panel a byline that only just fits can go either way, by a line of 24px.
+    test.each([
+      ['mixed', 260, 25],
+      ['mixed', 320, 17],
+      ['mixed', 520, 17],
+      ['unspaced', 320, 17],
+    ])('%s history rows %dpx wide are as tall as estimated', async (rows, width, tolerance) => {
+      await open(`?history=${rows}`);
+      await page.addStyleTag({
+        content: `* { overflow-anchor: none !important; } #scroller { width: ${width}px !important; }`,
+      });
+      await scrollTo(0.5);
+      expect(await worstJumpScrollingUp(60)).toBeLessThanOrEqual(tolerance);
+    });
+
+    const reload = () =>
+      page.evaluate(() => (window as Window & { reload?: () => void }).reload?.());
+
+    test('the row that was current is measured again once a newer revision replaces it', async () => {
+      await open('?history');
+      await page.addStyleTag({
+        content: '* { overflow-anchor: none !important; } #scroller { width: 320px !important; }',
+      });
+      await scrollTo(0.1);
+      const [first, ...rest] = mixedHistory(300);
+      await page.route('**/history', (route) =>
+        route.fulfill({ json: { history: [{ ...first, oid: 'f'.repeat(40) }, first, ...rest] } }),
+      );
+      const height = () => page.evaluate(() => document.querySelector('#scroller')?.scrollHeight);
+      const before = await height();
+      await reload();
+      await page.waitForFunction(
+        (before) => document.querySelector('#scroller')?.scrollHeight !== before,
+        before,
+      );
+      await page.unroute('**/history');
+      const steps = await page.evaluate(() =>
+        Math.floor((document.querySelector('#scroller')?.scrollTop ?? 0) / 100),
+      );
+      expect(steps).toBeGreaterThan(20);
+      expect(await worstJumpScrollingUp(steps)).toBeLessThanOrEqual(17);
+    });
+
+    test.each(['?history', '?count=1000'])(
+      'Page Down keeps scrolling after the focused row is gone (%s)',
+      async (query) => {
+        await open(query);
+        const focusable = page.locator('.history-entry button, .history-entry[role=button]');
+        await focusable.first().focus();
+        for (let i = 0; i < 8; i++) {
+          await page.keyboard.press('PageDown');
+          await page.waitForTimeout(100);
+        }
+        await page.waitForFunction(
+          () => (document.querySelector('#scroller')?.scrollTop ?? 0) > 3000,
+        );
+        expect(await page.evaluate(() => document.activeElement?.id)).toBe('scroller');
+      },
+    );
+
+    test('the history still follows the scroll after a failed reload', async () => {
+      await open('?history');
+      await page.route('**/history', (route) => route.fulfill({ status: 500, json: {} }));
+      await reload();
+      await page.getByText('Could not load history').waitFor();
+      await page.unroute('**/history');
+      await reload();
+      await page.waitForSelector('.history-entry');
+      await scrollTo(0.5);
+      expect(await rowCount()).toBeLessThan(80);
     });
   },
 );

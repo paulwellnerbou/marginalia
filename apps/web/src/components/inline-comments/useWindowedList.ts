@@ -104,6 +104,8 @@ export function useWindowedList({
   // per-row estimates replace the measurements a resize made stale.
   const estimatesPerRow = typeof estimateHeight === 'function';
   const syncViewport = useRef<(() => void) | null>(null);
+  /** Row that held the focus when its element was last let go of. */
+  const focusedKey = useRef<string | null>(null);
   /** List width the remembered heights belong to. */
   const measuredWidth = useRef(0);
 
@@ -134,6 +136,7 @@ export function useWindowedList({
         rowObserver.current?.observe(el);
         noteHeight(key, el.getBoundingClientRect().height);
       } else {
+        if (previous?.contains(document.activeElement)) focusedKey.current = key;
         elements.current.delete(key);
       }
     },
@@ -243,6 +246,15 @@ export function useWindowedList({
   // clamp scrollTop, or complete a focus jump without a scroll event yet.
   useIsomorphicLayoutEffect(() => {
     syncViewport.current?.();
+  });
+
+  // Focus on a row that scrolls out of the window would fall back to the page
+  // body, where the keys that were scrolling the list no longer reach it.
+  useIsomorphicLayoutEffect(() => {
+    const key = focusedKey.current;
+    focusedKey.current = null;
+    if (key === null || elements.current.has(key) || !keys.includes(key)) return;
+    scrollParentOf(rootRef.current)?.focus({ preventScroll: true });
   });
 
   /*
