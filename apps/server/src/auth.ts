@@ -11,6 +11,8 @@ import { propagateRename, upsertDocUser } from './users.js';
 
 export const CLIENT_HEADER = 'x-marginalia-client';
 export const CLIENT_NAME_HEADER = 'x-marginalia-client-name';
+/** One open page. A client id is shared by a person's tabs and paired devices. */
+export const CONNECTION_HEADER = 'x-marginalia-connection';
 export const INVITE_HEADER = 'x-marginalia-invite';
 export const SESSION_COOKIE = 'marginalia_session';
 export const INVITE_SESSION_COOKIE = 'marginalia_invite_session';
@@ -36,6 +38,8 @@ export const INVITE_TOKEN_COOKIE = 'marginalia_invite_token';
 export interface Identity {
   clientId: string;
   displayName: string;
+  /** The page the request came from, so realtime can skip it alone. */
+  connectionId?: string;
 }
 
 export type Role = 'admin' | 'editor' | 'collaborator' | 'reader';
@@ -73,6 +77,11 @@ export function readIdentity(headers: Headers): Identity | null {
   const displayName = decodeHeaderValue(rawName);
   if (displayName.length < 1 || displayName.length > 80) return null;
   return { clientId, displayName };
+}
+
+export function readConnectionId(headers: Headers): string | undefined {
+  const connectionId = headers.get(CONNECTION_HEADER);
+  return connectionId && connectionId.length <= 200 ? connectionId : undefined;
 }
 
 export function readClientId(headers: Headers): string | null {
@@ -260,6 +269,19 @@ export function headersWithInviteCookie(req: Request): Headers {
  * Returns one resolved identity so callers don't re-derive authorship.
  */
 export function authorize(
+  db: Database,
+  doc: DocumentRow,
+  headers: Headers,
+  sessionToken: string | null,
+  inviteSessionToken?: string | null,
+): AuthDecision {
+  const decision = decideAccess(db, doc, headers, sessionToken, inviteSessionToken);
+  const connectionId = readConnectionId(headers);
+  if (!decision.ok || !decision.identity || !connectionId) return decision;
+  return { ...decision, identity: { ...decision.identity, connectionId } };
+}
+
+function decideAccess(
   db: Database,
   doc: DocumentRow,
   headers: Headers,

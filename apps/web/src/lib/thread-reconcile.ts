@@ -74,11 +74,10 @@ export function mergeArchiveThreads(
 /**
  * Local open threads a fresh read of the open set no longer lists.
  *
- * Every mutation is broadcast to every subscriber except the client that
- * made it, and the client id is shared by every tab of one browser and by
- * every paired device. So an accept or a resolve made in another tab of
- * the same author reaches this one only through the next open read, where
- * the thread has simply gone missing. These are the threads to re-read one
+ * Mutations are broadcast, but a page whose socket was down or that was
+ * suspended hears nothing. An accept or a resolve made meanwhile reaches
+ * it only through the next open read, where the thread has simply gone
+ * missing. These are the threads to re-read one
  * by one, so an accepted proposal lands as resolved rather than lingering
  * as an open one that paints its whole block.
  */

@@ -880,9 +880,8 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
   /**
    * Re-read the open threads a fresh open read no longer listed.
    *
-   * Broadcasts skip the acting client, and the client id is shared by
-   * every tab of this author and by their paired devices, so an accept or
-   * a resolve made in another tab reaches this one only as a thread that
+   * Events are lost while the socket is down or the app is suspended, so
+   * an accept or a resolve made meanwhile shows up only as a thread that
    * vanished from the next open read. The merge has dropped that copy
    * already; reading the thread back lands it in its settled state. An
    * accept also rewrote the document, which this client was not told
@@ -921,7 +920,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
    * Accepting a proposal resolves the plain comment threads it answers, or
    * — while another proposal for one is still undecided — keeps it open
    * but carries it onto the new text. Every other client hears about a
-   * resolve through `comment.updated`; the acting client is deliberately
+   * resolve through `comment.updated`; the acting page is deliberately
    * excluded from that broadcast, and the reconcile behind it reads only
    * the open set — where a thread that has just been resolved no longer
    * appears. So without this the accepting user's own list keeps showing
@@ -2009,7 +2008,11 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
             if (id) reconcileThread(id);
             else scheduleRefresh();
             const comment = raw.comment as Record<string, unknown> | undefined;
-            const author = comment?.author as { display_name?: string } | undefined;
+            const author = comment?.author as
+              | { client_id?: string; display_name?: string }
+              | undefined;
+            // Made in another tab or on a paired device: not news to anyone.
+            if (author?.client_id === getClientId()) break;
             notify('New edit proposal', `${author?.display_name ?? 'Someone'} proposed a change.`);
             break;
           }
@@ -2039,6 +2042,13 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
           if (threadsLoaded.current) scheduleRefresh();
           else void refreshThreads();
         },
+        // The open set is enough here: if the socket turns out to be dead,
+        // `onReconnect` follows with the full catch-up. A first load still in
+        // flight is left alone: this read would supersede its answer, and
+        // the column would stay empty if this one then failed.
+        onForeground: () => {
+          if (!cancelled && threadsLoaded.current) reconcileThreadsSoon();
+        },
       },
     );
     return () => {
@@ -2048,7 +2058,14 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       pending.clear();
       sub.close();
     };
-  }, [doc.uid, refreshThreads, landThread, dropThread, acceptBookmarkedThreadIds]);
+  }, [
+    doc.uid,
+    refreshThreads,
+    reconcileThreadsSoon,
+    landThread,
+    dropThread,
+    acceptBookmarkedThreadIds,
+  ]);
 
   // Memoized so downstream useCallbacks can list it as a single dep instead
   // of mirroring [displayName, effectiveDisplayName] each time.
@@ -2996,8 +3013,8 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       resolveIdentity,
     ],
   );
-  // Other tabs of this browser share its client id, so neither the server
-  // nor the realtime channel tells them that a thread bookmark changed.
+  // Thread bookmarks are private, so the document's realtime channel carries
+  // no event for them and other tabs of this browser are told directly.
   const bookmarksChannel = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;

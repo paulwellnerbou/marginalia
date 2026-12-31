@@ -1,6 +1,7 @@
 import type { AnchorSection } from './anchor-target.js';
 import {
   getClientId,
+  getConnectionId,
   getDisplayName,
   getDisplayNameFor,
   getDisplayNameSetAtFor,
@@ -689,6 +690,7 @@ async function requestBinary(
 
 function setIdentityHeaders(headers: Headers, identity: Identity | null, docUid?: string): void {
   headers.set('x-marginalia-client', identity?.clientId ?? getClientId());
+  headers.set('x-marginalia-connection', getConnectionId());
   if (!identity?.displayName) return;
   // The stored name stands for whichever name the document's keyring uses,
   // which can differ from the page's while one document replaces another.

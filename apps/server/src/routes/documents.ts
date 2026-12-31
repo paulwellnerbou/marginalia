@@ -110,7 +110,7 @@ import {
 } from '../group-links.js';
 import { newDocumentUid, newInviteToken } from '../ids.js';
 import { clientKey, FixedWindowRateLimiter } from '../rate-limit.js';
-import type { Realtime } from '../realtime.js';
+import type { Realtime, Sender } from '../realtime.js';
 import { renderDocumentCached, renderDocumentCopy } from '../render-cache.js';
 import { listDocUserNameMap, upsertDocUser } from '../users.js';
 import { gcAssetIfOrphan, listAttached } from './assets.js';
@@ -1130,13 +1130,13 @@ export async function afterSourceSaved(
     updateStmt.run(...reanchorParams(upd, now, comment.id));
   }
 
-  reanchorAndBroadcast(deps, doc, knownBlocks, now, identity.clientId);
+  reanchorAndBroadcast(deps, doc, knownBlocks, now, identity);
 
   if (isContentChange(previousSource, nextSource)) {
     realtime.broadcast(
       doc.uid,
       { type: 'document.updated', oid, author: identity.displayName },
-      identity.clientId,
+      identity,
     );
   }
 }
@@ -2746,7 +2746,7 @@ function reanchorAndBroadcast(
   doc: DocumentRow,
   blocks: Map<string, BlockSourceRange>,
   now: number,
-  exceptClientId: string,
+  sender: Sender,
 ): void {
   const orphaned = reanchorProposals(deps.db, doc.uid, blocks, doc.format, now);
   for (const row of orphaned) {
@@ -2756,7 +2756,7 @@ function reanchorAndBroadcast(
         type: 'edit_proposal.updated',
         edit_proposal: toEditProposalWire(row),
       },
-      exceptClientId,
+      sender,
     );
   }
 }
@@ -3002,12 +3002,12 @@ async function restoreHistoryVersion(c: Context, deps: AppDeps) {
     updateStmt.run(...reanchorParams(upd, now, comment.id));
   }
 
-  reanchorAndBroadcast(deps, doc, knownBlocks, now, decision.identity.clientId);
+  reanchorAndBroadcast(deps, doc, knownBlocks, now, decision.identity);
 
   realtime.broadcast(
     doc.uid,
     { type: 'document.updated', oid, author: decision.identity.displayName },
-    decision.identity.clientId,
+    decision.identity,
   );
 
   return c.json({ oid });
@@ -3065,7 +3065,7 @@ async function revertHistoryEdit(c: Context, deps: AppDeps) {
       if (anchorUnchanged(comment, upd)) continue;
       updateStmt.run(...reanchorParams(upd, now, comment.id));
     }
-    reanchorAndBroadcast(deps, doc, knownBlocks, now, decision.identity.clientId);
+    reanchorAndBroadcast(deps, doc, knownBlocks, now, decision.identity);
   } else if (meta.action === 'accept-proposal' && meta.proposalId) {
     // Proposal rollback retains its existing latest-only semantics because it
     // must reopen discussion state alongside the source change. It is not the
@@ -3100,7 +3100,7 @@ async function revertHistoryEdit(c: Context, deps: AppDeps) {
       realtime.broadcast(
         doc.uid,
         { type: 'edit_proposal.updated', edit_proposal: toEditProposalWire(row) },
-        decision.identity.clientId,
+        decision.identity,
       );
     }
   } else {
@@ -3116,7 +3116,7 @@ async function revertHistoryEdit(c: Context, deps: AppDeps) {
           type: 'edit_proposal.updated',
           edit_proposal: toEditProposalWire(reopened),
         },
-        decision.identity.clientId,
+        decision.identity,
       );
     }
   }
@@ -3127,7 +3127,7 @@ async function revertHistoryEdit(c: Context, deps: AppDeps) {
       realtime.broadcast(
         doc.uid,
         { type: 'comment.updated', comment: toCommentWire(answered) },
-        decision.identity.clientId,
+        decision.identity,
       );
     }
   }
@@ -3135,7 +3135,7 @@ async function revertHistoryEdit(c: Context, deps: AppDeps) {
   realtime.broadcast(
     doc.uid,
     { type: 'document.updated', oid, author: decision.identity.displayName },
-    decision.identity.clientId,
+    decision.identity,
   );
 
   return c.json({

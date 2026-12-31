@@ -523,13 +523,13 @@ async function createThread(c: Context, deps: AppDeps) {
         type: 'edit_proposal.created',
         edit_proposal: toProposalWire(root),
       },
-      identity.clientId,
+      identity,
     );
   } else {
     realtime.broadcast(
       doc.uid,
       { type: 'comment.created', comment: toLegacyCommentWire(rootComment) },
-      identity.clientId,
+      identity,
     );
   }
   if (mentionTargets.length > 0) {
@@ -773,7 +773,7 @@ async function repairThreadAnchor(c: Context, deps: AppDeps) {
       realtime.broadcast(
         doc.uid,
         { type: 'edit_proposal.updated', edit_proposal: toProposalWire(updated) },
-        identity.clientId,
+        identity,
       );
     }
 
@@ -1012,17 +1012,13 @@ async function editThreadRoot(c: Context, deps: AppDeps) {
   const visibilityChanged = row.is_hidden !== updated.is_hidden;
   if (updated.is_hidden === 1) {
     if (visibilityChanged) {
-      realtime.broadcast(
-        doc.uid,
-        { type: 'comment.deleted', comment_id: updated.id },
-        identity.clientId,
-      );
+      realtime.broadcast(doc.uid, { type: 'comment.deleted', comment_id: updated.id }, identity);
     }
   } else if (visibilityChanged) {
     realtime.broadcast(
       doc.uid,
       { type: 'comment.created', comment: toLegacyCommentWire(updated) },
-      identity.clientId,
+      identity,
     );
   } else if (isProposalRow(updated)) {
     realtime.broadcast(
@@ -1031,13 +1027,13 @@ async function editThreadRoot(c: Context, deps: AppDeps) {
         type: 'edit_proposal.updated',
         edit_proposal: toProposalWire(updated),
       },
-      decision.identity.clientId,
+      decision.identity,
     );
   } else {
     realtime.broadcast(
       doc.uid,
       { type: 'comment.updated', comment: toLegacyCommentWire(updated) },
-      decision.identity.clientId,
+      decision.identity,
     );
   }
   if (mentionTargets.length > 0) {
@@ -1078,7 +1074,7 @@ function markProposalConflicted(
   deps.realtime.broadcast(
     doc.uid,
     { type: 'edit_proposal.updated', edit_proposal: toProposalWire(updated) },
-    identity.clientId,
+    identity,
   );
 }
 
@@ -1157,7 +1153,7 @@ async function readProposalRebaseTarget(
       realtime.broadcast(
         doc.uid,
         { type: 'edit_proposal.updated', edit_proposal: toProposalWire(orphaned) },
-        identity.clientId,
+        identity,
       );
     }
     return { ok: false, status: 409, error: 'proposal-orphaned' };
@@ -1408,7 +1404,7 @@ async function resolveThreadConflict(c: Context, deps: AppDeps) {
     realtime.broadcast(
       doc.uid,
       { type: 'edit_proposal.updated', edit_proposal: toProposalWire(updated) },
-      identity.clientId,
+      identity,
     );
   }
 
@@ -1496,7 +1492,7 @@ function broadcastReplyCreated(
   deps.realtime.broadcast(
     docUid,
     { type: 'comment.created', comment: toLegacyCommentWire(created.reply) },
-    identity.clientId,
+    identity,
   );
   if (created.mentionTargets.length > 0) {
     deps.realtime.broadcastToDisplayNames(
@@ -1556,14 +1552,10 @@ async function deleteThread(c: Context, deps: AppDeps) {
     realtime.broadcast(
       doc.uid,
       { type: 'edit_proposal.deleted', edit_proposal_id: tid },
-      decision.identity.clientId,
+      decision.identity,
     );
   } else if (row.is_hidden === 0) {
-    realtime.broadcast(
-      doc.uid,
-      { type: 'comment.deleted', comment_id: tid },
-      decision.identity.clientId,
-    );
+    realtime.broadcast(doc.uid, { type: 'comment.deleted', comment_id: tid }, decision.identity);
   }
   return c.body(null, 204);
 }
@@ -1664,19 +1656,19 @@ async function editThreadReply(c: Context, deps: AppDeps) {
       realtime.broadcast(
         doc.uid,
         { type: 'comment.deleted', comment_id: updatedReply.id },
-        decision.identity.clientId,
+        decision.identity,
       );
     } else if (visibilityChanged) {
       realtime.broadcast(
         doc.uid,
         { type: 'comment.created', comment: toLegacyCommentWire(updatedReply) },
-        decision.identity.clientId,
+        decision.identity,
       );
     } else if (updatedReply.is_hidden === 0) {
       realtime.broadcast(
         doc.uid,
         { type: 'comment.updated', comment: toLegacyCommentWire(updatedReply) },
-        decision.identity.clientId,
+        decision.identity,
       );
     }
   }
@@ -1739,11 +1731,7 @@ async function deleteThreadReply(c: Context, deps: AppDeps) {
 
   db.prepare('UPDATE comments SET deleted_at = ? WHERE id = ?').run(Date.now(), cid);
   if (thread.is_hidden === 0 && reply.is_hidden === 0) {
-    realtime.broadcast(
-      doc.uid,
-      { type: 'comment.deleted', comment_id: cid },
-      decision.identity.clientId,
-    );
+    realtime.broadcast(doc.uid, { type: 'comment.deleted', comment_id: cid }, decision.identity);
   }
   return c.body(null, 204);
 }
@@ -1896,7 +1884,7 @@ async function toggleCommentReaction(c: Context, deps: AppDeps) {
     realtime.broadcast(
       doc.uid,
       { type: 'comment.updated', comment: toLegacyCommentWire(target) },
-      identity.clientId,
+      identity,
     );
   }
 
@@ -2164,7 +2152,7 @@ async function respondToThread(c: Context, deps: AppDeps) {
         type: 'edit_proposal.updated',
         edit_proposal: toProposalWire(proposal),
       },
-      identity.clientId,
+      identity,
     );
   }
 
@@ -2181,13 +2169,13 @@ async function respondToThread(c: Context, deps: AppDeps) {
           type: 'edit_proposal.updated',
           edit_proposal: toProposalWire(updated),
         },
-        identity.clientId,
+        identity,
       );
     } else {
       realtime.broadcast(
         doc.uid,
         { type: 'comment.updated', comment: toLegacyCommentWire(updated) },
-        identity.clientId,
+        identity,
       );
     }
   }
@@ -2195,7 +2183,7 @@ async function respondToThread(c: Context, deps: AppDeps) {
     realtime.broadcast(
       doc.uid,
       { type: 'document.updated', oid: documentOid, author: identity.displayName },
-      identity.clientId,
+      identity,
     );
   }
 
@@ -2205,7 +2193,7 @@ async function respondToThread(c: Context, deps: AppDeps) {
       realtime.broadcast(
         doc.uid,
         { type: 'comment.updated', comment: toLegacyCommentWire(answered) },
-        identity.clientId,
+        identity,
       );
     }
   }
@@ -2385,7 +2373,7 @@ async function prepareAcceptProposalThread(
           type: 'edit_proposal.updated',
           edit_proposal: toProposalWire(updated),
         },
-        identity.clientId,
+        identity,
       );
     }
     throw new ThreadActionError(409, 'proposal-orphaned');
