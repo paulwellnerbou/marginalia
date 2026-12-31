@@ -6,9 +6,12 @@ import {
   mergeArchiveThreads,
   mergeOpenThreads,
   staleOpenThreads,
+  ThreadReadOrder,
   threadContainingComment,
   threadIdOfComment,
 } from './thread-reconcile.js';
+
+const NONE: ReadonlySet<string> = new Set();
 
 function thread(
   id: string,
@@ -134,7 +137,7 @@ describe('mergeOpenThreads', () => {
     const openWas = thread('open-1', 2);
     const openNow = thread('open-1', 2, ['new-reply']);
 
-    const merged = mergeOpenThreads([archived, openWas], [openNow]);
+    const merged = mergeOpenThreads([archived, openWas], [openNow], NONE);
 
     expect(merged.map((t) => t.id)).toEqual(['done-1', 'open-1']);
     // The re-read copy wins for the open thread; the archive is untouched.
@@ -143,7 +146,7 @@ describe('mergeOpenThreads', () => {
   });
 
   test('adds a thread opened elsewhere since the last read', () => {
-    const merged = mergeOpenThreads([thread('a', 1)], [thread('a', 1), thread('b', 2)]);
+    const merged = mergeOpenThreads([thread('a', 1)], [thread('a', 1), thread('b', 2)], NONE);
 
     expect(merged.map((t) => t.id)).toEqual(['a', 'b']);
   });
@@ -151,33 +154,56 @@ describe('mergeOpenThreads', () => {
   test('keeps the archive even when the open read is empty', () => {
     // Resolving the last open thread: the read answers with nothing, and
     // dropping the settled work on that basis would empty the column.
-    const merged = mergeOpenThreads([thread('done-1', 1), thread('done-2', 2)], []);
+    const merged = mergeOpenThreads([thread('done-1', 1), thread('done-2', 2)], [], NONE);
 
     expect(merged.map((t) => t.id)).toEqual(['done-1', 'done-2']);
   });
 
   test('orders by root timestamp, as a full read arrives', () => {
-    const merged = mergeOpenThreads([thread('late', 9)], [thread('early', 1), thread('mid', 5)]);
+    const merged = mergeOpenThreads(
+      [thread('late', 9)],
+      [thread('early', 1), thread('mid', 5)],
+      NONE,
+    );
 
     expect(merged.map((t) => t.id)).toEqual(['early', 'mid', 'late']);
   });
 
   test('a thread appearing in both is not duplicated', () => {
-    const merged = mergeOpenThreads([thread('x', 1), thread('y', 2)], [thread('x', 1)]);
+    const merged = mergeOpenThreads([thread('x', 1), thread('y', 2)], [thread('x', 1)], NONE);
 
     expect(merged.map((t) => t.id)).toEqual(['x', 'y']);
   });
 
   test('drops a local open thread the read no longer lists', () => {
-    // Accepted in another tab of the same author: that tab is the acting
-    // client for the broadcast, so this one only sees the thread vanish.
+    // Accepted while this page's socket was down: it only sees the thread
+    // vanish.
     const settled = thread('done', 1, [], 'resolved');
     const gone = thread('accepted-elsewhere', 2, [], 'open');
     const still = thread('still-open', 3, [], 'open');
 
-    const merged = mergeOpenThreads([settled, gone, still], [still]);
+    const merged = mergeOpenThreads([settled, gone, still], [still], NONE);
 
     expect(merged.map((t) => t.id)).toEqual(['done', 'still-open']);
+  });
+
+  test('a thread changed during the read keeps its local side, and the rest still lands', () => {
+    const replied = thread('replied', 1, ['new-reply'], 'open');
+    const created = thread('created', 5, [], 'open');
+    const resolvedElsewhere = thread('resolved-elsewhere', 2, [], 'open');
+
+    const merged = mergeOpenThreads(
+      [replied, created, resolvedElsewhere],
+      [
+        thread('replied', 1, [], 'open'),
+        thread('deleted', 3, [], 'open'),
+        thread('other', 4, [], 'open'),
+      ],
+      new Set(['replied', 'created', 'deleted']),
+    );
+
+    expect(merged.map((t) => t.id)).toEqual(['replied', 'other', 'created']);
+    expect(merged[0]).toBe(replied);
   });
 });
 
@@ -187,12 +213,52 @@ describe('staleOpenThreads', () => {
     const gone = thread('gone', 2, [], 'open');
     const still = thread('still', 3, [], 'open');
 
-    const stale = staleOpenThreads([settled, gone, still], [still]);
+    const stale = staleOpenThreads([settled, gone, still], [still], NONE);
 
     expect(stale.map((t) => t.id)).toEqual(['gone']);
   });
 
   test('a settled thread is never stale, however empty the read', () => {
-    expect(staleOpenThreads([thread('done', 1, [], 'resolved')], [])).toEqual([]);
+    expect(staleOpenThreads([thread('done', 1, [], 'resolved')], [], NONE)).toEqual([]);
+  });
+});
+
+describe('ThreadReadOrder', () => {
+  test('names only the threads changed after a read began', () => {
+    const order = new ThreadReadOrder();
+    order.touch('before');
+    const read = order.begin();
+    order.touch('during');
+
+    expect([...order.touchedSince(read)]).toEqual(['during']);
+    expect([...order.touchedSince(order.begin())]).toEqual([]);
+  });
+
+  test('a thread changed again during the read counts as changed', () => {
+    const order = new ThreadReadOrder();
+    order.touch('a');
+    const read = order.now();
+    order.touch('a');
+
+    expect([...order.touchedSince(read)]).toEqual(['a']);
+  });
+
+  test('a change to one thread does not stop a read from landing', () => {
+    const order = new ThreadReadOrder();
+    const read = order.begin();
+    order.touch('a');
+
+    expect(order.isLatest(read)).toBe(true);
+    expect(order.land(read)).toBe(true);
+  });
+
+  test('an older read lands until a newer one has', () => {
+    const order = new ThreadReadOrder();
+    const [first, second, third] = [order.begin(), order.begin(), order.begin()];
+
+    expect(order.isLatest(first)).toBe(false);
+    expect(order.land(first)).toBe(true);
+    expect(order.land(third)).toBe(true);
+    expect(order.land(second)).toBe(false);
   });
 });
