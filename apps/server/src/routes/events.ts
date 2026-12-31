@@ -1,9 +1,18 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import type { UpgradeWebSocket } from 'hono/ws';
-import { authorize, INVITE_SESSION_COOKIE, parseCookie, SESSION_COOKIE } from '../auth.js';
+import {
+  authorize,
+  CONNECTION_HEADER,
+  INVITE_SESSION_COOKIE,
+  parseCookie,
+  readConnectionId,
+  SESSION_COOKIE,
+} from '../auth.js';
 import type { DocumentRow } from '../db.js';
 import type { Realtime } from '../realtime.js';
+
+const PING = JSON.stringify({ type: 'ping' });
 
 export interface EventsDeps {
   db: Database;
@@ -29,6 +38,7 @@ export function eventsRouter(deps: EventsDeps): Hono {
       const clientId = c.req.query('client_id') ?? '';
       const clientName = c.req.query('client_name') ?? null;
       const inviteToken = c.req.query('invite') ?? null;
+      const connectionId = c.req.query('connection_id');
       const cookie = c.req.raw.headers.get('cookie');
       const sessionToken = parseCookie(cookie, SESSION_COOKIE);
       const inviteSessionToken = parseCookie(cookie, INVITE_SESSION_COOKIE);
@@ -40,6 +50,7 @@ export function eventsRouter(deps: EventsDeps): Hono {
       if (clientId) headers.set('x-marginalia-client', clientId);
       if (clientName) headers.set('x-marginalia-client-name', clientName);
       if (inviteToken) headers.set('x-marginalia-invite', inviteToken);
+      if (connectionId) headers.set(CONNECTION_HEADER, connectionId);
       let unsubscribe: (() => void) | null = null;
 
       return {
@@ -58,9 +69,16 @@ export function eventsRouter(deps: EventsDeps): Hono {
           unsubscribe = deps.realtime.subscribe(uid, {
             ws,
             clientId,
+            // Not from the decision: a visitor without a name has no identity.
+            connectionId: readConnectionId(headers),
             displayName: decision.identity?.displayName ?? null,
           });
           ws.send(JSON.stringify({ type: 'subscribed', uid }));
+        },
+        // Browsers cannot send WebSocket ping frames, so a page that wants to
+        // know whether its socket still works has to ask in a message.
+        onMessage(evt, ws) {
+          if (evt.data === PING) ws.send(JSON.stringify({ type: 'pong' }));
         },
         onClose() {
           unsubscribe?.();

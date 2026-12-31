@@ -38,6 +38,57 @@ export function threadContainingComment(threads: Thread[], commentId: string): s
 }
 
 /**
+ * Orders thread-list reads against each other and against single-thread
+ * changes. The network preserves neither order, and discarding a read
+ * because one thread changed while it was in flight would lose everything
+ * else it had to say.
+ */
+export class ThreadReadOrder {
+  private clock = 0;
+  private latest = 0;
+  private landed = 0;
+  private readonly touched = new Map<string, number>();
+
+  /** Start a read of the list. The stamp identifies it from here on. */
+  begin(): number {
+    this.latest = ++this.clock;
+    return this.latest;
+  }
+
+  /** A moment to measure from, for a read that replaces no other. */
+  now(): number {
+    return this.clock;
+  }
+
+  /** The local copy of this thread, or its absence, is newer than any read under way. */
+  touch(threadId: string): void {
+    this.touched.set(threadId, ++this.clock);
+  }
+
+  touchedSince(stamp: number): ReadonlySet<string> {
+    const ids = new Set<string>();
+    for (const [id, at] of this.touched) if (at > stamp) ids.add(id);
+    return ids;
+  }
+
+  /**
+   * Claim the list for a read that has answered. False when a read started
+   * later has already landed; one merely in flight does not count, because
+   * it may still fail.
+   */
+  land(stamp: number): boolean {
+    if (stamp < this.landed) return false;
+    this.landed = stamp;
+    return true;
+  }
+
+  /** Whether no later read was started, so a failure is this one's to report. */
+  isLatest(stamp: number): boolean {
+    return stamp === this.latest;
+  }
+}
+
+/**
  * Fold a just-arrived archive read into the threads already on screen.
  *
  * The archive answers a question asked before anything in `locallyTouched`
@@ -74,17 +125,20 @@ export function mergeArchiveThreads(
 /**
  * Local open threads a fresh read of the open set no longer lists.
  *
- * Every mutation is broadcast to every subscriber except the client that
- * made it, and the client id is shared by every tab of one browser and by
- * every paired device. So an accept or a resolve made in another tab of
- * the same author reaches this one only through the next open read, where
- * the thread has simply gone missing. These are the threads to re-read one
+ * Mutations are broadcast, but a page whose socket was down or that was
+ * suspended hears nothing. An accept or a resolve made meanwhile reaches
+ * it only through the next open read, where the thread has simply gone
+ * missing. These are the threads to re-read one
  * by one, so an accepted proposal lands as resolved rather than lingering
  * as an open one that paints its whole block.
  */
-export function staleOpenThreads(local: readonly Thread[], open: readonly Thread[]): Thread[] {
+export function staleOpenThreads(
+  local: readonly Thread[],
+  open: readonly Thread[],
+  touched: ReadonlySet<string>,
+): Thread[] {
   const fresh = new Set(open.map((t) => t.id));
-  return local.filter((t) => t.state === 'open' && !fresh.has(t.id));
+  return local.filter((t) => t.state === 'open' && !fresh.has(t.id) && !touched.has(t.id));
 }
 
 /**
@@ -105,10 +159,20 @@ export function staleOpenThreads(local: readonly Thread[], open: readonly Thread
  * `staleOpenThreads`) — and keeping that copy would show a thread, and
  * paint a highlight, that no longer exists. It is dropped here and the
  * caller re-reads it.
+ *
+ * Threads in `touched` changed while the read was in flight, so the local
+ * side wins for them, whether that is a newer copy or a deletion.
  */
-export function mergeOpenThreads(local: readonly Thread[], open: readonly Thread[]): Thread[] {
+export function mergeOpenThreads(
+  local: readonly Thread[],
+  open: readonly Thread[],
+  touched: ReadonlySet<string>,
+): Thread[] {
   const fresh = new Set(open.map((t) => t.id));
-  const merged = [...open, ...local.filter((t) => !fresh.has(t.id) && t.state !== 'open')];
+  const merged = [
+    ...open.filter((t) => !touched.has(t.id)),
+    ...local.filter((t) => touched.has(t.id) || (!fresh.has(t.id) && t.state !== 'open')),
+  ];
   merged.sort((a, b) => a.comments[0].created_at - b.comments[0].created_at);
   return merged;
 }

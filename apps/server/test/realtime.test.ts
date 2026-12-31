@@ -4,7 +4,12 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type App, createApp } from '../src/app.js';
-import { CLIENT_HEADER, CLIENT_NAME_HEADER, INVITE_HEADER } from '../src/auth.js';
+import {
+  CLIENT_HEADER,
+  CLIENT_NAME_HEADER,
+  CONNECTION_HEADER,
+  INVITE_HEADER,
+} from '../src/auth.js';
 import { loadConfig } from '../src/config.js';
 
 const ALICE = { id: 'aaaaaaaaaaaaaaaaaaaa', name: 'Alice' };
@@ -93,13 +98,14 @@ describe('realtime events', () => {
   function openSocket(
     uid: string,
     clientId: string,
-    opts: { clientName?: string; inviteToken?: string } = {},
+    opts: { clientName?: string; inviteToken?: string; connectionId?: string } = {},
   ): Promise<{ ws: WebSocket; events: unknown[] }> {
     const events: unknown[] = [];
     const params = new URLSearchParams();
     params.set('client_id', clientId);
     if (opts.clientName) params.set('client_name', opts.clientName);
     if (opts.inviteToken) params.set('invite', opts.inviteToken);
+    if (opts.connectionId) params.set('connection_id', opts.connectionId);
     const ws = new WebSocket(`${wsUrl(`/api/documents/${uid}/events`)}?${params.toString()}`);
     ws.addEventListener('message', (e) => {
       events.push(JSON.parse(String(e.data)));
@@ -224,6 +230,87 @@ describe('realtime events', () => {
     await new Promise((r) => setTimeout(r, 200));
     const commentEvent = events.find((e) => (e as { type: string }).type === 'comment.created');
     expect(commentEvent).toBeUndefined();
+    ws.close();
+  });
+
+  test('a resolve reaches the same client on another page, but not the page that made it', async () => {
+    const uid = await uploadDoc('# Hi');
+    const blockId = await firstBlockId(uid);
+    const headers = asAdmin();
+    headers.set(CONNECTION_HEADER, 'browser-page');
+    const created = await fetch(url(`/api/documents/${uid}/threads`), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ anchor: { block_id: blockId, quote: 'Hi' }, body: 'note' }),
+    });
+    const threadId = ((await created.json()) as { thread: { id: string } }).thread.id;
+
+    const browser = await openSocket(uid, ALICE.id, { connectionId: 'browser-page' });
+    const pwa = await openSocket(uid, ALICE.id, { connectionId: 'pwa-page' });
+    const updates = (events: unknown[]) =>
+      events.filter((e) => (e as { type: string }).type === 'comment.updated');
+    for (const { events } of [browser, pwa]) {
+      await waitFor(() => events.find((e) => (e as { type: string }).type === 'subscribed'));
+    }
+
+    const resolved = await fetch(url(`/api/documents/${uid}/threads/${threadId}/respond`), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'resolve' }),
+    });
+    expect(resolved.status).toBe(200);
+
+    const received = (await waitFor(() => updates(pwa.events)[0])) as { comment: { id: string } };
+    expect(received.comment.id).toBe(threadId);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(updates(browser.events)).toHaveLength(0);
+    browser.ws.close();
+    pwa.ws.close();
+  });
+
+  test('a save that orphans a proposal does not tell the page that saved', async () => {
+    const uid = await uploadDoc('# Hi\n\nA paragraph.\n');
+    const res = await fetch(url(`/api/documents/${uid}`), { headers: asAdmin() });
+    const { rendered } = (await res.json()) as { rendered: { blocks: Array<{ id: string }> } };
+    const headers = asAdmin();
+    headers.set(CONNECTION_HEADER, 'browser-page');
+    const proposed = await fetch(url(`/api/documents/${uid}/threads`), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        anchor: { block_id: rendered.blocks[1]?.id, quote: 'A paragraph.' },
+        proposal: { proposed_text: 'A better paragraph.' },
+      }),
+    });
+    expect(proposed.status).toBe(201);
+
+    const browser = await openSocket(uid, ALICE.id, { connectionId: 'browser-page' });
+    const pwa = await openSocket(uid, ALICE.id, { connectionId: 'pwa-page' });
+    const types = (events: unknown[]) => events.map((e) => (e as { type: string }).type);
+    for (const { events } of [browser, pwa]) {
+      await waitFor(() => (types(events).includes('subscribed') ? true : undefined));
+    }
+
+    const saved = await fetch(url(`/api/documents/${uid}`), {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ markdown: '# Hi\n\nEntirely unrelated words.\n' }),
+    });
+    expect(saved.status).toBe(200);
+
+    await waitFor(() => (types(pwa.events).includes('document.updated') ? true : undefined));
+    expect(types(pwa.events)).toContain('edit_proposal.updated');
+    await new Promise((r) => setTimeout(r, 200));
+    expect(types(browser.events)).toEqual(['subscribed']);
+    browser.ws.close();
+    pwa.ws.close();
+  });
+
+  test('a ping is answered with a pong', async () => {
+    const uid = await uploadDoc('# Hi');
+    const { ws, events } = await openSocket(uid, BOB.id);
+    ws.send(JSON.stringify({ type: 'ping' }));
+    await waitFor(() => events.find((e) => (e as { type: string }).type === 'pong'));
     ws.close();
   });
 

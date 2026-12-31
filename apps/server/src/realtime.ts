@@ -25,13 +25,17 @@ export class Realtime {
     if (set.size === 0) this.channels.delete(docUid);
   }
 
-  /** Fan out an event to every subscriber of `docUid`, except `exceptClientId`. */
-  broadcast(docUid: string, event: RealtimeEvent, exceptClientId?: string): void {
+  /**
+   * Fan out an event to every subscriber of `docUid`, except the page that
+   * caused it. The sender's other tabs and paired devices share its client
+   * id but not its connection id, and they need the event like anyone else.
+   */
+  broadcast(docUid: string, event: RealtimeEvent, sender?: Sender): void {
     const set = this.channels.get(docUid);
     if (!set) return;
     const payload = JSON.stringify(event);
     for (const sub of set) {
-      if (exceptClientId && sub.clientId === exceptClientId) continue;
+      if (sender && isSamePage(sub, sender)) continue;
       try {
         sub.ws.send(payload);
       } catch {
@@ -40,7 +44,11 @@ export class Realtime {
     }
   }
 
-  /** Fan out an event to subscribers whose resolved display name matches. */
+  /**
+   * Fan out an event to subscribers whose resolved display name matches.
+   * Skips the whole client, not just the page: this notifies a person, and
+   * nobody needs telling on one device what they wrote on another.
+   */
   broadcastToDisplayNames(
     docUid: string,
     displayNames: string[],
@@ -73,9 +81,19 @@ export class Realtime {
   }
 }
 
-export interface Subscriber {
-  ws: WSContext;
+export interface Sender {
   clientId: string;
+  /** Absent for callers that name no page: older web clients, the CLI, MCP. */
+  connectionId?: string | undefined;
+}
+
+/** Without a connection id on either side, the client id is all there is to go by. */
+function isSamePage(sub: Subscriber, sender: Sender): boolean {
+  return sub.clientId === sender.clientId && sub.connectionId === sender.connectionId;
+}
+
+export interface Subscriber extends Sender {
+  ws: WSContext;
   displayName: string | null;
 }
 

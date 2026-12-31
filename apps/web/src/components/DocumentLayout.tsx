@@ -141,6 +141,7 @@ import {
   mergeArchiveThreads,
   mergeOpenThreads,
   staleOpenThreads,
+  ThreadReadOrder,
   threadContainingComment,
   threadIdOfComment,
 } from '../lib/thread-reconcile.js';
@@ -666,20 +667,12 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
     [],
   );
   /**
-   * Full thread/document reads are authoritative snapshots, but the network
-   * does not preserve their freshness order. Only the newest read that was
-   * started may replace local state; entity-level mutation responses bump the
-   * same counter so a read begun before that mutation cannot undo it.
+   * Full thread reads are authoritative snapshots, but the network does not
+   * preserve their freshness order. Every write to a single thread is marked
+   * here, so a read begun before it cannot undo it and still delivers the rest.
    */
-  const threadSnapshotRequestRef = useRef(0);
+  const threadReads = useRef(new ThreadReadOrder());
   const documentRefreshRequestRef = useRef(0);
-  /**
-   * Set only while the initial archive read is in flight; collects the ids
-   * of threads reconciled locally in that window so the merge does not
-   * overwrite them with the older archive copy. Null the rest of the time —
-   * once the archive has landed there is nothing to protect against.
-   */
-  const archiveMergeGuard = useRef<Set<string> | null>(null);
   /** The document the in-flight archive read belongs to, so a stale one
    * cannot merge settled threads into a document that has since changed. */
   const archiveUidRef = useRef<string>('');
@@ -857,9 +850,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
 
   /** Merge one thread into the list, in the order the server would return it. */
   const landThread = useCallback((thread: Thread) => {
-    // A snapshot requested before this mutation completed is stale now.
-    threadSnapshotRequestRef.current += 1;
-    archiveMergeGuard.current?.add(thread.id);
+    threadReads.current.touch(thread.id);
     setThreads((prev) => {
       const index = prev.findIndex((t) => t.id === thread.id);
       const next = index >= 0 ? prev.map((t, i) => (i === index ? thread : t)) : [...prev, thread];
@@ -872,17 +863,15 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
 
   /** Remove a thread that has been deleted or is no longer visible here. */
   const dropThread = useCallback((threadId: string) => {
-    threadSnapshotRequestRef.current += 1;
-    archiveMergeGuard.current?.add(threadId);
+    threadReads.current.touch(threadId);
     setThreads((prev) => prev.filter((t) => t.id !== threadId));
   }, []);
 
   /**
    * Re-read the open threads a fresh open read no longer listed.
    *
-   * Broadcasts skip the acting client, and the client id is shared by
-   * every tab of this author and by their paired devices, so an accept or
-   * a resolve made in another tab reaches this one only as a thread that
+   * Events are lost while the socket is down or the app is suspended, so
+   * an accept or a resolve made meanwhile shows up only as a thread that
    * vanished from the next open read. The merge has dropped that copy
    * already; reading the thread back lands it in its settled state. An
    * accept also rewrote the document, which this client was not told
@@ -893,7 +882,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       if (stale.length === 0) return;
       void Promise.all(
         stale.map((s) => {
-          archiveMergeGuard.current?.add(s.id);
+          threadReads.current.touch(s.id);
           return fetchThread(doc.uid, s.id).then(
             (thread) => {
               if (thread) landThread(thread);
@@ -921,7 +910,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
    * Accepting a proposal resolves the plain comment threads it answers, or
    * — while another proposal for one is still undecided — keeps it open
    * but carries it onto the new text. Every other client hears about a
-   * resolve through `comment.updated`; the acting client is deliberately
+   * resolve through `comment.updated`; the acting page is deliberately
    * excluded from that broadcast, and the reconcile behind it reads only
    * the open set — where a thread that has just been resolved no longer
    * appears. So without this the accepting user's own list keeps showing
@@ -942,7 +931,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
     async (threadIds: readonly string[]) => {
       await Promise.all(
         threadIds.map((threadId) => {
-          archiveMergeGuard.current?.add(threadId);
+          threadReads.current.touch(threadId);
           return fetchThread(doc.uid, threadId).then(
             (thread) => {
               if (thread) landThread(thread);
@@ -1012,7 +1001,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
     // to success would leave the reader who most needs it, the one whose
     // read failed, as the only one it never runs for.
     const withArchive = archiveWanted.current;
-    const requestId = ++threadSnapshotRequestRef.current;
+    const read = threadReads.current.begin();
     const bookmarkWritesBefore = bookmarkWrites.current;
     try {
       const res = await retryRequest(() =>
@@ -1023,12 +1012,17 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
             : { state: 'open', consumeMentions: false, fresh: true },
         ),
       );
-      if (requestId !== threadSnapshotRequestRef.current) return;
+      if (!threadReads.current.land(read)) return;
       // Without the archive the fresh open set is not the whole document,
       // so it is merged rather than swapped in — a resolved thread pulled
       // in on its own, by a deep link or a mutation, has to survive.
-      const stale = withArchive ? [] : staleOpenThreads(threadsRef.current, res.threads);
-      setThreads((prev) => (withArchive ? res.threads : mergeOpenThreads(prev, res.threads)));
+      const touched = threadReads.current.touchedSince(read);
+      const stale = withArchive ? [] : staleOpenThreads(threadsRef.current, res.threads, touched);
+      setThreads((prev) =>
+        withArchive
+          ? mergeArchiveThreads(prev, res.threads, touched)
+          : mergeOpenThreads(prev, res.threads, touched),
+      );
       setResolvedThreadCount(res.counts?.resolved ?? 0);
       acceptBookmarkedThreadIds(res.bookmarked_thread_ids, bookmarkWritesBefore);
       // This read was the whole document, so the archive is present again
@@ -1039,7 +1033,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       threadsLoaded.current = true;
       reconcileStaleThreads(stale);
     } catch (err) {
-      if (requestId !== threadSnapshotRequestRef.current) return;
+      if (!threadReads.current.isLatest(read)) return;
       reportError('DocumentLayout.refreshThreads', err, { uid: doc.uid });
     }
   }, [doc.uid, reconcileStaleThreads, acceptBookmarkedThreadIds]);
@@ -1054,22 +1048,23 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
    * against 32 KB on the document that prompted this.
    */
   const reconcileOpenThreads = useCallback(async () => {
-    const requestId = ++threadSnapshotRequestRef.current;
+    const read = threadReads.current.begin();
     const bookmarkWritesBefore = bookmarkWrites.current;
     try {
       const res = await retryRequest(() =>
         listThreads(doc.uid, { state: 'open', consumeMentions: false, fresh: true }),
       );
-      if (requestId !== threadSnapshotRequestRef.current) return;
-      const stale = staleOpenThreads(threadsRef.current, res.threads);
-      setThreads((prev) => mergeOpenThreads(prev, res.threads));
+      if (!threadReads.current.land(read)) return;
+      const touched = threadReads.current.touchedSince(read);
+      const stale = staleOpenThreads(threadsRef.current, res.threads, touched);
+      setThreads((prev) => mergeOpenThreads(prev, res.threads, touched));
       setResolvedThreadCount(res.counts?.resolved ?? 0);
       acceptBookmarkedThreadIds(res.bookmarked_thread_ids, bookmarkWritesBefore);
       setMentionCandidates(res.mention_candidates);
       threadsLoaded.current = true;
       reconcileStaleThreads(stale);
     } catch (err) {
-      if (requestId !== threadSnapshotRequestRef.current) return;
+      if (!threadReads.current.isLatest(read)) return;
       reportError('DocumentLayout.reconcileOpenThreads', err, { uid: doc.uid });
     }
   }, [doc.uid, reconcileStaleThreads, acceptBookmarkedThreadIds]);
@@ -1103,13 +1098,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
     const uid = doc.uid;
     // Threads reconciled locally while this read is in flight. It answers a
     // question asked before those landed, so it must not undo them.
-    const mutatedDuringArchiveRead = new Set<string>();
-    archiveMergeGuard.current = mutatedDuringArchiveRead;
-    const releaseGuard = () => {
-      if (archiveMergeGuard.current === mutatedDuringArchiveRead) {
-        archiveMergeGuard.current = null;
-      }
-    };
+    const startedAt = threadReads.current.now();
     // Clear the flag for whichever document is current when this settles;
     // a stale read finishing for an old document must not touch it.
     const clearLoading = () => {
@@ -1126,12 +1115,11 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
         setMentionCandidates(r.mention_candidates);
         setResolvedThreadCount(r.counts?.resolved ?? 0);
         acceptBookmarkedThreadIds(r.bookmarked_thread_ids, bookmarkWritesBefore);
-        setThreads((prev) => mergeArchiveThreads(prev, r.threads, mutatedDuringArchiveRead));
-        releaseGuard();
+        const touched = threadReads.current.touchedSince(startedAt);
+        setThreads((prev) => mergeArchiveThreads(prev, r.threads, touched));
       },
       (err) => {
         clearLoading();
-        releaseGuard();
         archiveLoad.current = null;
         if (uid !== archiveUidRef.current || isAbortError(err)) return;
         reportError('DocumentLayout.listThreads.archive', err, { uid });
@@ -1743,7 +1731,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
     const bookmarkWritesBefore = ++bookmarkWrites.current;
     setBookmarkedThreadIds(NO_THREAD_IDS);
     setBookmarksOnServer(false);
-    const requestId = ++threadSnapshotRequestRef.current;
+    const read = threadReads.current.begin();
     archiveUidRef.current = doc.uid;
     archiveLoad.current = null;
     archiveWanted.current = false;
@@ -1754,9 +1742,9 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       (r) => {
         if (cancelled) return;
         setThreadsLoading(false);
-        // A mutation that landed while this was in flight outranks it.
-        if (requestId === threadSnapshotRequestRef.current) {
-          setThreads(r.threads);
+        if (threadReads.current.land(read)) {
+          const touched = threadReads.current.touchedSince(read);
+          setThreads((prev) => mergeOpenThreads(prev, r.threads, touched));
           setResolvedThreadCount(r.counts?.resolved ?? 0);
           acceptBookmarkedThreadIds(r.bookmarked_thread_ids, bookmarkWritesBefore);
           threadsLoaded.current = true;
@@ -1774,7 +1762,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
         // The read is over either way; a pane still claiming to load
         // would outlast the failure toast below.
         setThreadsLoading(false);
-        if (requestId !== threadSnapshotRequestRef.current || isAbortError(err)) return;
+        if (!threadReads.current.isLatest(read) || isAbortError(err)) return;
         reportError('DocumentLayout.listThreads', err, { uid: doc.uid });
         // Silence here reads as "this document has no comments" — the
         // column, the highlights and the thread count all agree on it.
@@ -1933,7 +1921,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
         setTimeout(() => {
           pending.delete(threadId);
           if (cancelled) return;
-          archiveMergeGuard.current?.add(threadId);
+          threadReads.current.touch(threadId);
           fetchThread(doc.uid, threadId).then(
             (thread) => {
               if (cancelled) return;
@@ -1985,20 +1973,22 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
             break;
           }
           case 'mention.created': {
-            const requestId = ++threadSnapshotRequestRef.current;
+            const read = threadReads.current.begin();
             const bookmarkWritesBefore = bookmarkWrites.current;
             void listThreads(doc.uid)
               .then((res) => {
                 if (cancelled) return;
                 notifyPendingMentions(res.threads, res.pending_mentions);
-                if (requestId !== threadSnapshotRequestRef.current) return;
-                setThreads(res.threads);
+                if (!threadReads.current.land(read)) return;
+                const touched = threadReads.current.touchedSince(read);
+                setThreads((prev) => mergeArchiveThreads(prev, res.threads, touched));
+                threadsLoaded.current = true;
                 setResolvedThreadCount(res.counts?.resolved ?? 0);
                 acceptBookmarkedThreadIds(res.bookmarked_thread_ids, bookmarkWritesBefore);
                 setMentionCandidates(res.mention_candidates);
               })
               .catch((err) => {
-                if (cancelled || requestId !== threadSnapshotRequestRef.current) return;
+                if (cancelled || !threadReads.current.isLatest(read)) return;
                 reportError('DocumentLayout.mention.created', err, { uid: doc.uid });
               });
             break;
@@ -2009,7 +1999,11 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
             if (id) reconcileThread(id);
             else scheduleRefresh();
             const comment = raw.comment as Record<string, unknown> | undefined;
-            const author = comment?.author as { display_name?: string } | undefined;
+            const author = comment?.author as
+              | { client_id?: string; display_name?: string }
+              | undefined;
+            // Made in another tab or on a paired device: not news to anyone.
+            if (author?.client_id === getClientId()) break;
             notify('New edit proposal', `${author?.display_name ?? 'Someone'} proposed a change.`);
             break;
           }
@@ -2039,6 +2033,13 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
           if (threadsLoaded.current) scheduleRefresh();
           else void refreshThreads();
         },
+        // The open set is enough here: if the socket turns out to be dead,
+        // `onReconnect` follows with the full catch-up. A first load still in
+        // flight is as fresh as this read would be, and has to stay the
+        // latest one for its failure to be reported.
+        onForeground: () => {
+          if (!cancelled && threadsLoaded.current) reconcileThreadsSoon();
+        },
       },
     );
     return () => {
@@ -2048,7 +2049,14 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       pending.clear();
       sub.close();
     };
-  }, [doc.uid, refreshThreads, landThread, dropThread, acceptBookmarkedThreadIds]);
+  }, [
+    doc.uid,
+    refreshThreads,
+    reconcileThreadsSoon,
+    landThread,
+    dropThread,
+    acceptBookmarkedThreadIds,
+  ]);
 
   // Memoized so downstream useCallbacks can list it as a single dep instead
   // of mirroring [displayName, effectiveDisplayName] each time.
@@ -2284,7 +2292,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       }
       try {
         const repaired = await apiRepairProposalAnchor(doc.uid, id, identity);
-        threadSnapshotRequestRef.current += 1;
+        threadReads.current.touch(repaired.id);
         setThreads((prev) => {
           const index = prev.findIndex((thread) => thread.id === repaired.id);
           const next =
@@ -2549,7 +2557,8 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       if (!identity) return;
       try {
         await apiDelete(doc.uid, nodeId, identity);
-        threadSnapshotRequestRef.current += 1;
+        const threadId = threadContainingComment(threadsRef.current, nodeId);
+        if (threadId) threadReads.current.touch(threadId);
         setThreads((prev) =>
           prev.map((t) => {
             if (!t.comments.slice(1).some((r) => r.id === nodeId)) return t;
@@ -2582,7 +2591,7 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
           try {
             const updated = await apiToggleReaction(doc.uid, nodeId, emoji, identity);
             const updatedComment = updated.comments.find((comment) => comment.id === nodeId);
-            threadSnapshotRequestRef.current += 1;
+            threadReads.current.touch(updated.id);
             setThreads((prev) => {
               const existing = prev.find((thread) => thread.id === updated.id);
               if (!existing) {
@@ -2996,8 +3005,8 @@ export function DocumentLayout({ doc, onDocSettingsChanged, editHref, pending }:
       resolveIdentity,
     ],
   );
-  // Other tabs of this browser share its client id, so neither the server
-  // nor the realtime channel tells them that a thread bookmark changed.
+  // Thread bookmarks are private, so the document's realtime channel carries
+  // no event for them and other tabs of this browser are told directly.
   const bookmarksChannel = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;

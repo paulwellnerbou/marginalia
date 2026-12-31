@@ -176,6 +176,17 @@ export function getClientId(): string {
   return id;
 }
 
+const connectionId = randomHex(16);
+
+/**
+ * Names this page load. The clientId is shared by every tab and paired
+ * device, so this is what lets the server keep a page's own changes from
+ * coming back to it while still telling the person's other pages.
+ */
+export function getConnectionId(): string {
+  return connectionId;
+}
+
 /**
  * Overwrite the browser's clientId. Only pairing does this: adopting the
  * keyring's clientId is what makes several devices one author rather
